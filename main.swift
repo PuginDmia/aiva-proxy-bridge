@@ -34,9 +34,17 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
     var running: Bool = false          // рантайм-статус, не сохраняется осмысленно
 }
 
+struct AppSettings: Codable, Equatable {
+    var healthIntervalSec: Int = 60     // как часто проверять прокси
+    var failThreshold: Int = 2          // неудачных проверок подряд до переключения
+    var autoRestartGost: Bool = true    // ретраи: перезапускать мост при падении
+    var gostMaxRetries: Int = 3         // максимум ретраев моста
+}
+
 struct AppConfig: Codable {
     var proxies: [ProxyConfig] = []
     var programs: [ProgramConfig] = []
+    var settings: AppSettings? = nil    // optional — совместимость со старыми конфигами
 }
 
 extension Notification.Name {
@@ -58,7 +66,9 @@ final class BridgeManager: ObservableObject {
     private var failCounts: [UUID: Int] = [:]
     private var aliveState: [UUID: Bool] = [:]
     private var isChecking = false
-    static let healthInterval: TimeInterval = 60
+    private var desired: [UUID: Bool] = [:]   // мост должен работать (включён пользователем)
+    private var gostRetries: [UUID: Int] = [:]
+    var settings = AppSettings()
 
     var gostPath: String {
         let p = NSString(string: "~/.local/bin/gost").expandingTildeInPath
@@ -75,20 +85,35 @@ final class BridgeManager: ObservableObject {
            let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) {
             proxies = cfg.proxies
             programs = cfg.programs
+            if let s = cfg.settings { settings = s }
             for i in programs.indices { programs[i].running = false }
         } else {
             importLegacy()
         }
         appendLog("AIVA Proxy Bridge запущен. Мосты продолжают работать, даже если закрыть окно.")
-        appendLog("Автопроверка прокси каждые \(Int(Self.healthInterval)) сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий.")
+        appendLog("Автопроверка прокси каждые \(settings.healthIntervalSec) сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: \(settings.autoRestartGost ? "до \(settings.gostMaxRetries)" : "выключены").")
         startHealthMonitor()
+    }
+
+    // MARK: настройки
+
+    func updateSettings(_ s: AppSettings) {
+        settings = s
+        save()
+        scheduleHealthTimer()
+        appendLog("⚙️ Настройки: проверка каждые \(s.healthIntervalSec) сек · переключение после \(s.failThreshold) неудач · ретраи моста \(s.autoRestartGost ? "до \(s.gostMaxRetries)" : "выключены")")
     }
 
     // MARK: автопроверка и failover
 
     func startHealthMonitor() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkAll() }
-        healthTimer = Timer.scheduledTimer(withTimeInterval: Self.healthInterval, repeats: true) { [weak self] _ in
+        scheduleHealthTimer()
+    }
+
+    private func scheduleHealthTimer() {
+        healthTimer?.invalidate()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(settings.healthIntervalSec), repeats: true) { [weak self] _ in
             self?.checkAll()
         }
     }
@@ -110,7 +135,7 @@ final class BridgeManager: ObservableObject {
             }
         } else {
             failCounts[id, default: 0] += 1
-            if failCounts[id] == 2 {
+            if failCounts[id] == settings.failThreshold {
                 failoverFrom(id)
             }
         }
@@ -126,7 +151,17 @@ final class BridgeManager: ObservableObject {
             return
         }
         guard let repl = proxies.first(where: { $0.id != deadId && $0.alive == true }) else {
-            appendLog("⚠️ Прокси \(dead.display) не отвечает, а рабочих запасных нет — мосты оставлены как есть.")
+            appendLog("⚠️ Прокси \(dead.display) не отвечает, а рабочих запасных нет.")
+            if settings.autoRestartGost {
+                for prog in targets where procs[prog.id] != nil {
+                    let n = (gostRetries[prog.id] ?? 0) + 1
+                    if n <= settings.gostMaxRetries {
+                        gostRetries[prog.id] = n
+                        appendLog("↻ «\(prog.name)»: ретрай \(n)/\(settings.gostMaxRetries) — перезапуск моста на том же прокси")
+                        restartBridge(prog.id)
+                    }
+                }
+            }
             return
         }
         for prog in targets {
@@ -155,7 +190,7 @@ final class BridgeManager: ObservableObject {
     // MARK: сохранение
 
     func save() {
-        let cfg = AppConfig(proxies: proxies, programs: programs)
+        let cfg = AppConfig(proxies: proxies, programs: programs, settings: settings)
         if let data = try? JSONEncoder().encode(cfg) {
             try? data.write(to: configURL, options: .atomic)
         }
@@ -225,6 +260,8 @@ final class BridgeManager: ObservableObject {
     }
 
     func deleteProgram(_ pg: ProgramConfig) {
+        desired[pg.id] = false
+        gostRetries[pg.id] = 0
         procs[pg.id]?.terminate()
         procs[pg.id] = nil
         programs.removeAll { $0.id == pg.id }
@@ -321,16 +358,39 @@ final class BridgeManager: ObservableObject {
         let id = prog.id
         p.terminationHandler = { [weak self] proc in
             pipe.fileHandleForReading.readabilityHandler = nil
-            DispatchQueue.main.async {
-                self?.procs[id] = nil
-                self?.markRunning(id, false)
-                self?.appendLog("Мост остановлен: 127.0.0.1:\(prog.localPort) (код \(proc.terminationStatus))")
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.procs[id] = nil
+                self.markRunning(id, false)
+                self.appendLog("Мост остановлен: 127.0.0.1:\(prog.localPort) (код \(proc.terminationStatus))")
+                // ретрай: мост должен работать, но gost умер сам (обрыв, сбой)
+                guard self.desired[id] == true else { return }
+                let maxRetries = self.settings.autoRestartGost ? self.settings.gostMaxRetries : 0
+                let n = (self.gostRetries[id] ?? 0) + 1
+                if n <= maxRetries {
+                    self.gostRetries[id] = n
+                    self.appendLog("↻ «\(prog.name)»: ретрай моста \(n)/\(maxRetries) через 3 сек")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        guard let self, self.desired[id] == true, self.procs[id] == nil,
+                              let prog = self.programs.first(where: { $0.id == id }) else { return }
+                        self.startBridge(prog)
+                    }
+                } else if maxRetries > 0 {
+                    self.appendLog("✖ «\(prog.name)»: ретраи моста исчерпаны (\(maxRetries)). Включи снова кнопкой Старт.")
+                }
             }
         }
         do {
             try p.run()
             procs[id] = p
             markRunning(id, true)
+            desired[id] = true
+            gostRetries[id] = 0
+            // мост проработал стабильно полторы минуты — счётчик ретраев сбрасывается
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+                guard let self else { return }
+                if self.procs[id] != nil, self.desired[id] == true { self.gostRetries[id] = 0 }
+            }
             appendLog("Мост запущен: 127.0.0.1:\(prog.localPort) → \(proxy.scheme)://\(proxy.display) («\(prog.name)»)")
         } catch {
             appendLog("Ошибка запуска gost: \(error.localizedDescription)")
@@ -338,6 +398,8 @@ final class BridgeManager: ObservableObject {
     }
 
     func stopBridge(_ prog: ProgramConfig) {
+        desired[prog.id] = false
+        gostRetries[prog.id] = 0
         procs[prog.id]?.terminate()
     }
 
@@ -531,6 +593,10 @@ struct ContentView: View {
             HStack {
                 Text("Журнал").font(.headline)
                 Spacer()
+                Button("⚙ Настройки") {
+                    AppDelegate.shared?.showSettings()
+                }
+                .controlSize(.small)
                 Text("gost: \(m.gostPath)").font(.caption2).foregroundStyle(.secondary)
             }
             ScrollViewReader { r in
@@ -893,6 +959,9 @@ struct MiniPanelView: View {
                     AppDelegate.shared?.showMainWindow()
                 }
                 Spacer()
+                Button("Настройки") {
+                    AppDelegate.shared?.showSettings()
+                }
                 Button("Обновления") {
                     AppDelegate.shared?.checkUpdates()
                 }
@@ -949,6 +1018,70 @@ struct MiniProgramRow: View {
                 .help("Запустить приложение через мост")
             }
         }
+    }
+}
+
+// MARK: — Настройки (ретраи, интервалы)
+
+struct SettingsSheet: View {
+    @ObservedObject var m = BridgeManager.shared
+    var onClose: (() -> Void)? = nil
+
+    @State private var interval: Int
+    @State private var threshold: Int
+    @State private var autoRestart: Bool
+    @State private var maxRetries: Int
+
+    init(onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
+        let s = BridgeManager.shared.settings
+        _interval = State(initialValue: s.healthIntervalSec)
+        _threshold = State(initialValue: s.failThreshold)
+        _autoRestart = State(initialValue: s.autoRestartGost)
+        _maxRetries = State(initialValue: s.gostMaxRetries)
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Настройки").font(.headline)
+            Form {
+                Picker("Проверять прокси каждые", selection: $interval) {
+                    Text("30 секунд").tag(30)
+                    Text("1 минуту").tag(60)
+                    Text("2 минуты").tag(120)
+                    Text("5 минут").tag(300)
+                }
+                Picker("Переключать прокси после неудач подряд", selection: $threshold) {
+                    ForEach(1...4, id: \.self) { Text("\($0)").tag($0) }
+                }
+                Toggle("⟳ Ретраи: перезапускать мост, если gost упал или замен нет", isOn: $autoRestart)
+                Picker("Максимум ретраев моста", selection: $maxRetries) {
+                    ForEach(1...5, id: \.self) { Text("\($0)").tag($0) }
+                }
+                Text("Ретрай — мост автоматически поднимается заново на том же порту: gost упал, соединение оборвалось или замен среди прокси нет. Счётчик ретраев сбрасывается, когда мост проработал стабильно 1,5 минуты.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 460)
+            HStack {
+                if let onClose {
+                    Button("Закрыть") { onClose() }.keyboardShortcut(.cancelAction)
+                }
+                Spacer()
+                Button("Сохранить") {
+                    var s = m.settings
+                    s.healthIntervalSec = interval
+                    s.failThreshold = threshold
+                    s.autoRestartGost = autoRestart
+                    s.gostMaxRetries = maxRetries
+                    m.updateSettings(s)
+                    onClose?()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .frame(width: 460)
+        }
+        .padding()
     }
 }
 
@@ -1049,6 +1182,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         if (notification.object as? NSWindow) === window { window = nil }
+    }
+
+    // MARK: настройки — отдельное маленькое окно
+
+    private var settingsWindow: NSWindow?
+
+    func showSettings() {
+        if popover.isShown { popover.performClose(nil) }
+        let w: NSWindow
+        if let existing = settingsWindow {
+            w = existing
+        } else {
+            w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 420),
+                         styleMask: [.titled, .closable],
+                         backing: .buffered, defer: false)
+            w.title = "Настройки — AIVA Proxy Bridge"
+            w.isReleasedWhenClosed = false
+            w.center()
+            settingsWindow = w
+        }
+        w.contentView = NSHostingView(rootView: SettingsSheet(onClose: { [weak self] in
+            self?.settingsWindow?.close()
+        }))
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     // MARK: обновления с GitHub Releases

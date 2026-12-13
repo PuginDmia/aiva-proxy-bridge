@@ -125,10 +125,16 @@ public class MainForm : Form
 
         // —— журнал ——
         var logPanel = new Panel { Dock = DockStyle.Bottom, Height = 175, Padding = new Padding(12, 6, 12, 8) };
-        var logHead = new Panel { Dock = DockStyle.Top, Height = 24 };
-        var lblLog = new Label { Text = "Журнал", AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold) };
-        lblGost = new Label { Text = "", AutoSize = true, ForeColor = Color.DimGray, Location = new Point(560, 4), Anchor = AnchorStyles.Top | AnchorStyles.Right };
-        logHead.Controls.AddRange(new Control[] { lblLog, lblGost });
+        var logHead = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 30, WrapContents = false };
+        var lblLog = new Label { Text = "Журнал", AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, 6, 8, 0) };
+        var btnSettings = new Button { Text = "⚙ Настройки", AutoSize = true, Margin = new Padding(2, 2, 8, 2) };
+        btnSettings.Click += (s, e) =>
+        {
+            using var f = new SettingsForm();
+            f.ShowDialog(this);
+        };
+        lblGost = new Label { Text = "", AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(2, 8, 0, 0) };
+        logHead.Controls.AddRange(new Control[] { lblLog, btnSettings, lblGost });
         txtLog = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -560,6 +566,79 @@ public class ProgramDialog : Form
             g.AutoFailover = chkFailover.Checked;
             Result = g;
             DialogResult = DialogResult.OK;
+        };
+    }
+}
+
+// —— диалог настроек (ретраи, интервалы) ——
+
+public class SettingsForm : Form
+{
+    public SettingsForm()
+    {
+        Text = "Настройки — AIVA Proxy Bridge";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MaximizeBox = MinimizeBox = false;
+        ClientSize = new Size(470, 240);
+        Font = new Font("Segoe UI", 9.5f);
+
+        var s = BridgeManager.Shared.Settings;
+
+        var lbl1 = new Label { Text = "Проверять прокси каждые", AutoSize = true, Location = new Point(16, 20) };
+        var cbInterval = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(210, 16), Width = 240 };
+        int[] intervals = { 30, 60, 120, 300 };
+        cbInterval.Items.AddRange(new object[] { "30 секунд", "1 минуту", "2 минуты", "5 минут" });
+        var idx = Array.IndexOf(intervals, s.HealthIntervalSec);
+        cbInterval.SelectedIndex = idx >= 0 ? idx : 1;
+
+        var lbl2 = new Label { Text = "Переключать прокси после неудач", AutoSize = true, Location = new Point(16, 58) };
+        var cbThreshold = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(210, 54), Width = 240 };
+        cbThreshold.Items.AddRange(new object[] { "1", "2", "3", "4" });
+        cbThreshold.SelectedIndex = Math.Clamp(s.FailThreshold, 1, 4) - 1;
+
+        var chk = new CheckBox
+        {
+            Text = "⟳ Ретраи: перезапускать мост, если gost упал или замен нет",
+            AutoSize = true,
+            Location = new Point(16, 96),
+            Width = 440,
+        };
+        chk.Checked = s.AutoRestartGost;
+
+        var lbl3 = new Label { Text = "Максимум ретраев моста", AutoSize = true, Location = new Point(16, 130) };
+        var cbRetries = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(210, 126), Width = 240 };
+        cbRetries.Items.AddRange(new object[] { "1", "2", "3", "4", "5" });
+        cbRetries.SelectedIndex = Math.Clamp(s.GostMaxRetries, 1, 5) - 1;
+
+        var hint = new Label
+        {
+            Text = "Ретрай — мост автоматически поднимается заново на том же порту: gost упал, соединение оборвалось или замен среди прокси нет. Счётчик ретраев сбрасывается, когда мост проработал стабильно 1,5 минуты.",
+            Location = new Point(16, 162),
+            Size = new Size(438, 44),
+            ForeColor = Color.DimGray,
+            Font = new Font("Segoe UI", 8.5f),
+        };
+
+        var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Location = new Point(0, 208), Size = new Size(470, 36), Padding = new Padding(14, 4, 14, 0) };
+        var ok = new Button { Text = "Сохранить", DialogResult = DialogResult.OK, Width = 110 };
+        var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, Width = 90 };
+        buttons.Controls.Add(ok);
+        buttons.Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+
+        Controls.AddRange(new Control[] { lbl1, cbInterval, lbl2, cbThreshold, chk, lbl3, cbRetries, hint, buttons });
+
+        ok.Click += (s, e) =>
+        {
+            BridgeManager.Shared.UpdateSettings(new AppSettings
+            {
+                HealthIntervalSec = intervals[cbInterval.SelectedIndex],
+                FailThreshold = cbThreshold.SelectedIndex + 1,
+                AutoRestartGost = chk.Checked,
+                GostMaxRetries = cbRetries.SelectedIndex + 1,
+            });
         };
     }
 }

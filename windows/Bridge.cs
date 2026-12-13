@@ -42,10 +42,19 @@ public class ProgramConfig
     [JsonPropertyName("running")] public bool Running { get; set; } = false; // рантайм-статус
 }
 
+public class AppSettings
+{
+    [JsonPropertyName("healthIntervalSec")] public int HealthIntervalSec { get; set; } = 60; // как часто проверять прокси
+    [JsonPropertyName("failThreshold")] public int FailThreshold { get; set; } = 2;          // неудач подряд до переключения
+    [JsonPropertyName("autoRestartGost")] public bool AutoRestartGost { get; set; } = true;  // ретраи моста
+    [JsonPropertyName("gostMaxRetries")] public int GostMaxRetries { get; set; } = 3;        // максимум ретраев
+}
+
 public class AppConfig
 {
     [JsonPropertyName("proxies")] public List<ProxyConfig> Proxies { get; set; } = new();
     [JsonPropertyName("programs")] public List<ProgramConfig> Programs { get; set; } = new();
+    [JsonPropertyName("settings")] public AppSettings? Settings { get; set; } // optional — совместимость со старыми конфигами
 }
 
 // —— Менеджер мостов ——
@@ -60,12 +69,14 @@ public class BridgeManager
     readonly Dictionary<Guid, Process> procs = new();
     readonly Dictionary<Guid, int> failCounts = new();
     readonly Dictionary<Guid, bool> aliveState = new();
+    readonly Dictionary<Guid, bool> desired = new();   // мост должен работать
+    readonly Dictionary<Guid, int> gostRetries = new();
     bool isChecking;
     System.Threading.Timer? healthTimer;
     readonly object logLock = new();
     readonly List<string> logs = new();
 
-    public static readonly TimeSpan HealthInterval = TimeSpan.FromSeconds(60);
+    public AppSettings Settings { get; private set; } = new();
 
     public string DataDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ProxyBridge");
@@ -81,9 +92,19 @@ public class BridgeManager
     {
         try { Directory.CreateDirectory(DataDir); } catch { }
         Load();
-        healthTimer = new System.Threading.Timer(_ => SafeCheckAll(), null, TimeSpan.FromSeconds(3), HealthInterval);
+        healthTimer = new System.Threading.Timer(_ => SafeCheckAll(), null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(Settings.HealthIntervalSec));
         AppendLog("AIVA Proxy Bridge запущен. Мосты продолжают работать, даже если закрыть окно.");
-        AppendLog($"Автопроверка прокси каждые {HealthInterval.TotalSeconds:F0} сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий.");
+        AppendLog($"Автопроверка прокси каждые {Settings.HealthIntervalSec} сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: {(Settings.AutoRestartGost ? $"до {Settings.GostMaxRetries}" : "выключены")}.");
+    }
+
+    // —— настройки ——
+
+    public void UpdateSettings(AppSettings s)
+    {
+        Settings = s;
+        Save();
+        healthTimer?.Change(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(s.HealthIntervalSec));
+        AppendLog($"⚙️ Настройки: проверка каждые {s.HealthIntervalSec} сек · переключение после {s.FailThreshold} неудач · ретраи моста {(s.AutoRestartGost ? $"до {s.GostMaxRetries}" : "выключены")}");
     }
 
     // —— журнал ——
@@ -108,7 +129,7 @@ public class BridgeManager
     {
         try
         {
-            var cfg = new AppConfig { Proxies = Proxies, Programs = Programs };
+            var cfg = new AppConfig { Proxies = Proxies, Programs = Programs, Settings = Settings };
             File.WriteAllText(ConfigPath, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception ex) { AppendLog("Ошибка сохранения настроек: " + ex.Message); }
@@ -125,6 +146,7 @@ public class BridgeManager
                 {
                     Proxies = cfg.Proxies ?? new();
                     Programs = cfg.Programs ?? new();
+                    if (cfg.Settings != null) Settings = cfg.Settings;
                     foreach (var p in Programs) p.Running = false;
                 }
             }
@@ -161,6 +183,8 @@ public class BridgeManager
 
     public void DeleteProgram(ProgramConfig g)
     {
+        desired[g.Id] = false;
+        gostRetries[g.Id] = 0;
         if (procs.TryGetValue(g.Id, out var proc)) { try { proc.Kill(); } catch { } procs.Remove(g.Id); }
         Programs.RemoveAll(x => x.Id == g.Id);
         Save();
@@ -194,7 +218,7 @@ public class BridgeManager
         {
             failCounts.TryGetValue(id, out var n);
             failCounts[id] = n + 1;
-            if (n + 1 == 2) FailoverFrom(id);
+            if (n + 1 == Settings.FailThreshold) FailoverFrom(id);
         }
         aliveState[id] = alive;
     }
@@ -208,7 +232,22 @@ public class BridgeManager
         var repl = Proxies.FirstOrDefault(x => x.Id != deadId && x.Alive == true);
         if (repl == null)
         {
-            AppendLog($"⚠️ Прокси {dead.Display} не отвечает, а рабочих запасных нет — мосты оставлены как есть.");
+            AppendLog($"⚠️ Прокси {dead.Display} не отвечает, а рабочих запасных нет.");
+            if (Settings.AutoRestartGost)
+            {
+                foreach (var prog in targets)
+                {
+                    if (!procs.ContainsKey(prog.Id)) continue;
+                    gostRetries.TryGetValue(prog.Id, out var n);
+                    n += 1;
+                    if (n <= Settings.GostMaxRetries)
+                    {
+                        gostRetries[prog.Id] = n;
+                        AppendLog($"↻ «{prog.Name}»: ретрай {n}/{Settings.GostMaxRetries} — перезапуск моста на том же прокси");
+                        RestartBridge(prog.Id);
+                    }
+                }
+            }
             return;
         }
         foreach (var prog in targets)
@@ -335,6 +374,32 @@ public class BridgeManager
             procs.Remove(id);
             SetRunning(id, false);
             AppendLog($"Мост остановлен: 127.0.0.1:{port}");
+            // ретрай: мост должен работать, но gost умер сам (обрыв, сбой)
+            if (!desired.TryGetValue(id, out var want) || !want) { try { p.Dispose(); } catch { } return; }
+            var maxRetries = Settings.AutoRestartGost ? Settings.GostMaxRetries : 0;
+            gostRetries.TryGetValue(id, out var n);
+            n += 1;
+            if (n <= maxRetries)
+            {
+                gostRetries[id] = n;
+                AppendLog($"↻ «{prog.Name}»: ретрай моста {n}/{maxRetries} через 3 сек");
+                Task.Run(async () =>
+                {
+                    await Task.Delay(3000);
+                    BeginUi(() =>
+                    {
+                        if (desired.TryGetValue(id, out var want2) && want2 && !procs.ContainsKey(id))
+                        {
+                            var prog2 = Programs.FirstOrDefault(x => x.Id == id);
+                            if (prog2 != null) StartBridge(prog2);
+                        }
+                    });
+                });
+            }
+            else if (maxRetries > 0)
+            {
+                AppendLog($"✖ «{prog.Name}»: ретраи моста исчерпаны ({maxRetries}). Включи снова кнопкой Старт.");
+            }
             try { p.Dispose(); } catch { }
         });
         try
@@ -344,6 +409,18 @@ public class BridgeManager
             p.BeginErrorReadLine();
             procs[id] = p;
             SetRunning(id, true);
+            desired[id] = true;
+            gostRetries[id] = 0;
+            // мост проработал стабильно полторы минуты — счётчик ретраев сбрасывается
+            Task.Run(async () =>
+            {
+                await Task.Delay(90000);
+                BeginUi(() =>
+                {
+                    if (procs.ContainsKey(id) && desired.TryGetValue(id, out var want3) && want3)
+                        gostRetries[id] = 0;
+                });
+            });
             AppendLog($"Мост запущен: 127.0.0.1:{port} → {proxy.Scheme}://{proxy.Display} («{prog.Name}»)");
         }
         catch (Exception ex)
@@ -355,6 +432,8 @@ public class BridgeManager
 
     public void StopBridge(ProgramConfig prog)
     {
+        desired[prog.Id] = false;
+        gostRetries[prog.Id] = 0;
         if (procs.TryGetValue(prog.Id, out var p)) { try { p.Kill(); } catch { } }
     }
 

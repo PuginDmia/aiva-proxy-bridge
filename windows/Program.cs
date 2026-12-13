@@ -40,6 +40,7 @@ public class TrayContext : ApplicationContext
         menu.Items.Add("Открыть панель", null, (s, e) => ShowForm());
         menu.Items.Add("Проверить все прокси", null, (s, e) => BridgeManager.Shared.CheckAll());
         menu.Items.Add("Проверить обновления", null, (s, e) => CheckUpdates());
+        menu.Items.Add("Настройки", null, (s, e) => ShowSettings());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, (s, e) => ExitApp());
 
@@ -102,6 +103,18 @@ public class TrayContext : ApplicationContext
             form.Show();
             form.Activate();
         }
+    }
+
+    void ShowSettings()
+    {
+        if (form == null || form.IsDisposed) ShowForm();
+        var f = form;
+        if (f == null || !f.IsHandleCreated) return;
+        f.BeginInvoke(() =>
+        {
+            using var sf = new SettingsForm();
+            sf.ShowDialog(f);
+        });
     }
 
     void CheckUpdates()
