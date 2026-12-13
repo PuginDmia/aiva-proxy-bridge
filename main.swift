@@ -730,6 +730,30 @@ struct ProxySheet: View {
     }
 }
 
+// MARK: — Известные приложения (пресеты)
+
+struct KnownApp {
+    let name: String
+    let path: String
+    let args: String
+
+    static func expand(_ p: String) -> String { NSString(string: p).expandingTildeInPath }
+
+    /// Известные AI-приложения и браузеры; тап по чипу подставляет имя, путь и аргументы.
+    /// OpenCode на mac — CLI (без терминала из GUI не запустить), предлагаем только на Windows.
+    static let all: [KnownApp] = [
+        KnownApp(name: "ChatGPT", path: "/Applications/ChatGPT.app", args: ""),
+        KnownApp(name: "Claude", path: "/Applications/Claude.app", args: "--proxy-server=http://127.0.0.1:{port}"),
+        KnownApp(name: "Antigravity", path: "/Applications/Antigravity.app", args: "--proxy-server=http://127.0.0.1:{port}"),
+        KnownApp(name: "Chrome", path: "/Applications/Google Chrome.app", args: "--proxy-server=http://127.0.0.1:{port}"),
+        KnownApp(name: "Edge", path: "/Applications/Microsoft Edge.app", args: "--proxy-server=http://127.0.0.1:{port}"),
+    ]
+
+    static var detected: [KnownApp] {
+        all.filter { FileManager.default.fileExists(atPath: expand($0.path)) }
+    }
+}
+
 // MARK: — Форма программы
 
 struct ProgramSheet: View {
@@ -763,6 +787,25 @@ struct ProgramSheet: View {
     var body: some View {
         VStack(spacing: 16) {
             Text(editing == nil ? "Новая программа" : "Изменить программу").font(.headline)
+            let known = KnownApp.detected
+            if !known.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Известные приложения — кликни, всё подставится:").font(.caption).foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(known, id: \.path) { app in
+                                Button(app.name) {
+                                    name = app.name
+                                    appPath = KnownApp.expand(app.path)
+                                    launchArgs = app.args
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .frame(width: 480, alignment: .leading)
+            }
             Form {
                 TextField("Название, например Antigravity", text: $name)
                 TextField("Локальный порт моста", value: $localPort, formatter: Self.portFormatter)

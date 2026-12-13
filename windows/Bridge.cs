@@ -421,6 +421,48 @@ public class BridgeManager
     }
 }
 
+// —— известные приложения (пресеты) ——
+
+public class KnownApp
+{
+    public string Name;
+    public string Path;
+    public string Args;
+}
+
+public static class KnownApps
+{
+    static readonly string LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    static readonly string UserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    /// Известные AI-приложения и браузеры; тап по чипу подставляет имя, путь и аргументы.
+    /// OpenCode — CLI: на Windows запускается с видимым окном консоли и переменными окружения.
+    static readonly (string name, string path, string args)[] all =
+    {
+        ("ChatGPT", Path.Combine(LocalAppData, "Programs", "ChatGPT", "ChatGPT.exe"),
+            "--proxy-server=http://127.0.0.1:{port}"),
+        ("Claude", Path.Combine(LocalAppData, "AnthropicClaude", "claude.exe"),
+            "--proxy-server=http://127.0.0.1:{port}"),
+        ("OpenCode", Path.Combine(UserProfile, ".opencode", "bin", "opencode.exe"), ""),
+        ("Chrome", @"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "--proxy-server=http://127.0.0.1:{port}"),
+        ("Edge", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "--proxy-server=http://127.0.0.1:{port}"),
+        ("Antigravity", Path.Combine(LocalAppData, "Programs", "Antigravity", "Antigravity.exe"),
+            "--proxy-server=http://127.0.0.1:{port}"),
+    };
+
+    public static List<KnownApp> Detected()
+    {
+        var list = new List<KnownApp>();
+        foreach (var (name, path, args) in all)
+        {
+            if (File.Exists(path)) list.Add(new KnownApp { Name = name, Path = path, Args = args });
+        }
+        return list;
+    }
+}
+
 // —— проверка обновлений ——
 
 public static class Updater

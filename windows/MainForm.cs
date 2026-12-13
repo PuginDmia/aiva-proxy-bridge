@@ -448,6 +448,28 @@ public class ProgramDialog : Form
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 68));
 
+        // чипы известных приложений — тап подставляет имя, путь и аргументы
+        var known = KnownApps.Detected();
+        if (known.Count > 0)
+        {
+            var chips = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = true };
+            foreach (var app in known)
+            {
+                var captured = app;
+                var chip = new Button { Text = app.Name, AutoSize = true, Margin = new Padding(1) };
+                chip.Click += (s, e) =>
+                {
+                    tbName.Text = captured.Name;
+                    tbApp.Text = captured.Path;
+                    tbArgs.Text = captured.Args;
+                };
+                chips.Controls.Add(chip);
+            }
+            table.Controls.Add(new Label { Text = "Известные:", Anchor = AnchorStyles.Left, AutoSize = true, ForeColor = Color.DimGray }, 0, table.RowCount);
+            table.Controls.Add(chips, 1, table.RowCount);
+            table.RowCount++;
+        }
+
         void Row(string label, Control c)
         {
             table.Controls.Add(new Label { Text = label, Anchor = AnchorStyles.Left, AutoSize = true }, 0, table.RowCount);
