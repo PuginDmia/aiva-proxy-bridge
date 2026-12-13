@@ -5,3 +5,6 @@ AIVAProxyBridge
 *.app/
 dist/
 *.zip
+windows/bin/
+windows/obj/
+
