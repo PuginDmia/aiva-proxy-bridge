@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -39,6 +40,8 @@ public class ProgramConfig
     [JsonPropertyName("appPath")] public string AppPath { get; set; } = "";
     [JsonPropertyName("launchArgs")] public string LaunchArgs { get; set; } = "--proxy-server=http://127.0.0.1:{port}";
     [JsonPropertyName("autoFailover")] public bool AutoFailover { get; set; } = true;
+    [JsonPropertyName("routeMode")] public string RouteMode { get; set; } = "all"; // all | domains
+    [JsonPropertyName("domains")] public List<string> Domains { get; set; } = new();
     [JsonPropertyName("running")] public bool Running { get; set; } = false; // рантайм-статус
 }
 
@@ -71,6 +74,7 @@ public class BridgeManager
     readonly Dictionary<Guid, bool> aliveState = new();
     readonly Dictionary<Guid, bool> desired = new();   // мост должен работать
     readonly Dictionary<Guid, int> gostRetries = new();
+    readonly HashSet<Guid> adoptedIds = new();         // мосты от прошлых запусков приложения
     bool isChecking;
     System.Threading.Timer? healthTimer;
     readonly object logLock = new();
@@ -95,6 +99,90 @@ public class BridgeManager
         healthTimer = new System.Threading.Timer(_ => SafeCheckAll(), null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(Settings.HealthIntervalSec));
         AppendLog("AIVA Proxy Bridge запущен. Мосты продолжают работать, даже если закрыть окно.");
         AppendLog($"Автопроверка прокси каждые {Settings.HealthIntervalSec} сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: {(Settings.AutoRestartGost ? $"до {Settings.GostMaxRetries}" : "выключены")}.");
+        AdoptRunningGosts();
+    }
+
+    // —— подбор мостов от прошлых запусков (gost живут дольше приложения) ——
+
+    void AdoptRunningGosts()
+    {
+        foreach (var prog in Programs.ToList())
+        {
+            var pid = PidListening(prog.LocalPort);
+            if (pid == null) continue;
+            var pname = ProcessName(pid).ToLowerInvariant();
+            if (!pname.Contains("gost"))
+            {
+                AppendLog($"⚠️ Порт {prog.LocalPort} занят чужим процессом (pid {pid}), не gost — мост «{prog.Name}» не запустить.");
+                continue;
+            }
+            adoptedIds.Add(prog.Id);
+            desired[prog.Id] = true;
+            prog.Running = true;
+            AppendLog($"Принят работающий мост «{prog.Name}»: 127.0.0.1:{prog.LocalPort} (запущен раньше, gost pid {pid})");
+        }
+        if (adoptedIds.Count > 0) BridgeStateChanged?.Invoke();
+    }
+
+    public static string? PidListening(int port)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("netstat", "-ano -p tcp")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return null;
+            var output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(10000);
+            foreach (var line in output.Split('\n'))
+            {
+                if (!line.Contains("LISTENING")) continue;
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                // TCP  127.0.0.1:8849  0.0.0.0:0  LISTENING  1234
+                if (parts.Length >= 5 && parts[1].EndsWith($":{port}"))
+                    return parts[4];
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    public static string ProcessName(string pid)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("tasklist", $"/FI \"PID eq {pid}\" /FO CSV /NH")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return "";
+            var output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(10000);
+            var first = output.Split('\n').FirstOrDefault(l => l.Contains('"'));
+            return first?.Split(',')[0].Trim('"') ?? "";
+        }
+        catch { return ""; }
+    }
+
+    static void KillPid(string pid)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("taskkill", $"/PID {pid} /F")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            Process.Start(psi)?.WaitForExit(5000);
+        }
+        catch { }
     }
 
     // —— настройки ——
@@ -175,8 +263,13 @@ public class BridgeManager
     public void UpsertProgram(ProgramConfig g)
     {
         var i = Programs.FindIndex(x => x.Id == g.Id);
-        if (i >= 0) Programs[i] = g; else Programs.Add(g);
-        if (!procs.ContainsKey(g.Id)) g.Running = false;
+        if (i >= 0)
+        {
+            Programs[i] = g;
+            if (!procs.ContainsKey(g.Id) && !adoptedIds.Contains(g.Id)) Programs[i].Running = false;
+        }
+        else Programs.Add(g);
+        if (g.RouteMode == "domains") WritePacFile(g);
         Save();
         BridgeStateChanged?.Invoke();
     }
@@ -355,6 +448,24 @@ public class BridgeManager
     public void StartBridge(ProgramConfig prog)
     {
         if (procs.ContainsKey(prog.Id)) return;
+        // порт занят? если это старый gost — прибиваем и занимаем порт
+        var busyPid = PidListening(prog.LocalPort);
+        if (busyPid != null)
+        {
+            var pname = ProcessName(busyPid).ToLowerInvariant();
+            if (pname.Contains("gost"))
+            {
+                AppendLog($"Порт {prog.LocalPort} занят старым gost (pid {busyPid}) — перезапускаю мост на нём.");
+                KillPid(busyPid);
+                Task.Delay(600).Wait();
+                adoptedIds.Remove(prog.Id);
+            }
+            else
+            {
+                AppendLog($"✖ Порт {prog.LocalPort} занят другим приложением (pid {busyPid}) — выбери другой порт.");
+                return;
+            }
+        }
         var proxy = Proxies.FirstOrDefault(x => x.Id == prog.ProxyId);
         if (proxy == null) { AppendLog($"«{prog.Name}»: не выбран прокси — мост не запущен."); return; }
         var psi = new ProcessStartInfo(GostPath, $"-L http://127.0.0.1:{prog.LocalPort} -F \"{proxy.UpstreamUrl}\"")
@@ -435,6 +546,15 @@ public class BridgeManager
         desired[prog.Id] = false;
         gostRetries[prog.Id] = 0;
         if (procs.TryGetValue(prog.Id, out var p)) { try { p.Kill(); } catch { } }
+        else if (adoptedIds.Contains(prog.Id))
+        {
+            // мост от прошлого запуска приложения — останавливаем по порту
+            var pid = PidListening(prog.LocalPort);
+            if (pid != null) KillPid(pid);
+            adoptedIds.Remove(prog.Id);
+            AppendLog($"Мост «{prog.Name}» остановлен (был запущен раньше).");
+            SetRunning(prog.Id, false);
+        }
     }
 
     /// Смена прокси на работающем мосту — перезапуск gost на том же порту
@@ -473,10 +593,19 @@ public class BridgeManager
             return;
         }
         var bridge = $"http://127.0.0.1:{prog.LocalPort}";
+        var argsStr = prog.LaunchArgs.Replace("{port}", prog.LocalPort.ToString());
+        if (prog.RouteMode == "domains")
+        {
+            // только сайты из списка: PAC-файл вместо --proxy-server (работает в Chromium-приложениях)
+            WritePacFile(prog);
+            var parts = argsStr.Split(' ').Where(a => !a.Contains("--proxy-server")).ToList();
+            parts.Add($"--proxy-pac-url=file:///{PacPath(prog).Replace('\\', '/')}");
+            argsStr = string.Join(" ", parts);
+        }
         var psi = new ProcessStartInfo(prog.AppPath)
         {
             UseShellExecute = false,
-            Arguments = prog.LaunchArgs.Replace("{port}", prog.LocalPort.ToString()),
+            Arguments = argsStr,
         };
         foreach (var k in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" })
             psi.EnvironmentVariables[k] = bridge;
@@ -487,6 +616,32 @@ public class BridgeManager
             AppendLog($"Запущено приложение «{prog.Name}» через мост {bridge}.");
         }
         catch (Exception ex) { AppendLog($"Ошибка запуска «{prog.Name}»: {ex.Message}"); }
+    }
+
+    // —— PAC — режим «только сайты из списка» ——
+
+    string PacPath(ProgramConfig prog) => Path.Combine(DataDir, $"pac-{prog.LocalPort}.pac");
+
+    void WritePacFile(ProgramConfig prog)
+    {
+        var domains = prog.Domains
+            .Select(d =>
+            {
+                var s = d.ToLowerInvariant().Trim();
+                foreach (var pref in new[] { "http://", "https://", "*.", "www.", "/" }) s = s.Replace(pref, "");
+                return s.Replace("*", "");
+            })
+            .Where(d => d.Length > 0)
+            .ToList();
+        var js = new StringBuilder();
+        js.AppendLine("function FindProxyForURL(url, host) {");
+        js.AppendLine($"  var bridge = \"PROXY 127.0.0.1:{prog.LocalPort}\";");
+        foreach (var d in domains)
+            js.AppendLine($"  if (host === \"{d}\" || shExpMatch(host, \"*.{d}\")) return bridge;");
+        js.AppendLine("  return \"DIRECT\";");
+        js.AppendLine("}");
+        try { File.WriteAllText(PacPath(prog), js.ToString()); }
+        catch (Exception ex) { AppendLog("Ошибка записи PAC: " + ex.Message); }
     }
 
     public void CopyBridgeAddress(ProgramConfig prog)

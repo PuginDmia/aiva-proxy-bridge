@@ -13,7 +13,8 @@ public class MainForm : Form
     TextBox txtLog = null!;
     Label lblGost = null!;
     Button btnProxyTest = null!, btnProxyEdit = null!, btnProxyDelete = null!;
-    Button btnProgToggle = null!, btnProgLaunch = null!, btnProgCopy = null!, btnProgEdit = null!, btnProgDelete = null!;
+    Button btnProgLaunch = null!, btnProgCopy = null!, btnProgEdit = null!, btnProgDelete = null!;
+    bool _suppressCheck;
     Label lblProgStatus = null!;
 
     public MainForm()
@@ -100,23 +101,33 @@ public class MainForm : Form
             FullRowSelect = true,
             HideSelection = false,
             MultiSelect = false,
+            CheckBoxes = true,
         };
+        lvPrograms.Columns.Add("", 34);
         lvPrograms.Columns.Add("Программа", 140);
         lvPrograms.Columns.Add("Мост", 140);
         lvPrograms.Columns.Add("Прокси", 150);
         lvPrograms.Columns.Add("Статус", 110);
+        lvPrograms.ItemChecked += (s, e) =>
+        {
+            if (_suppressCheck) return;
+            if (e.Item?.Tag is Guid id)
+            {
+                var prog = m.Programs.FirstOrDefault(x => x.Id == id);
+                if (prog != null && prog.Running != e.Item.Checked) m.ToggleBridge(prog);
+            }
+        };
         lvPrograms.DoubleClick += (s, e) => EditSelectedProgram();
         lvPrograms.SelectedIndexChanged += (s, e) => UpdateProgramButtons();
 
         lblProgStatus = new Label { Dock = DockStyle.Top, Height = 22, ForeColor = Color.DimGray, Padding = new Padding(2, 4, 0, 0) };
 
         var rpBtns = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, WrapContents = false };
-        btnProgToggle = Btn("Старт", (s, e) => WithSelectedProgram(p => m.ToggleBridge(p)));
         btnProgLaunch = Btn("▶ Приложение", (s, e) => WithSelectedProgram(p => m.LaunchProgram(p)));
         btnProgCopy = Btn("⧉ Адрес моста", (s, e) => WithSelectedProgram(p => m.CopyBridgeAddress(p)));
         btnProgEdit = Btn("✎ Изменить", (s, e) => EditSelectedProgram());
         btnProgDelete = Btn("🗑 Удалить", (s, e) => DeleteSelectedProgram());
-        rpBtns.Controls.AddRange(new Control[] { btnProgToggle, btnProgLaunch, btnProgCopy, btnProgEdit, btnProgDelete });
+        rpBtns.Controls.AddRange(new Control[] { btnProgLaunch, btnProgCopy, btnProgEdit, btnProgDelete });
 
         right.Controls.Add(lvPrograms);
         right.Controls.Add(lblProgStatus);
@@ -256,12 +267,13 @@ public class MainForm : Form
     void RefreshPrograms()
     {
         var selected = lvPrograms.SelectedItems.Count > 0 ? (Guid)lvPrograms.SelectedItems[0].Tag : Guid.Empty;
+        _suppressCheck = true;
         lvPrograms.BeginUpdate();
         lvPrograms.Items.Clear();
         foreach (var g in m.Programs)
         {
             var proxy = m.Proxies.FirstOrDefault(x => x.Id == g.ProxyId);
-            var item = new ListViewItem(g.Name) { Tag = g.Id, UseItemStyleForSubItems = false };
+            var item = new ListViewItem(g.Name) { Tag = g.Id, UseItemStyleForSubItems = false, Checked = g.Running };
             var hint = g.AutoFailover ? " · ⟳" : "";
             item.SubItems.Add($"127.0.0.1:{g.LocalPort}{hint}").ForeColor = SystemColors.WindowText;
             item.SubItems.Add(proxy?.Name ?? "— не выбран —").ForeColor = SystemColors.WindowText;
@@ -271,12 +283,12 @@ public class MainForm : Form
             if (g.Id == selected) item.Selected = true;
         }
         lvPrograms.EndUpdate();
+        _suppressCheck = false;
 
         var running = m.Programs.Count(p => p.Running);
         lblProgStatus.Text = running > 0 ? $"● мостов запущено: {running}" : "○ мосты выключены";
         lblProgStatus.ForeColor = running > 0 ? Color.Green : Color.DimGray;
 
-        btnProgToggle.Text = SelectedProgram()?.Running == true ? "Стоп" : "Старт";
         UpdateProgramButtons();
     }
 
@@ -284,12 +296,10 @@ public class MainForm : Form
     {
         var p = SelectedProgram();
         var has = p != null;
-        btnProgToggle.Enabled = has;
         btnProgLaunch.Enabled = has && !string.IsNullOrEmpty(p!.AppPath);
         btnProgCopy.Enabled = has;
         btnProgEdit.Enabled = has;
         btnProgDelete.Enabled = has;
-        btnProgToggle.Text = p?.Running == true ? "Стоп" : "Старт";
     }
 
     ProgramConfig? SelectedProgram()
@@ -447,7 +457,7 @@ public class ProgramDialog : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MaximizeBox = MinimizeBox = false;
-        ClientSize = new Size(470, 330);
+        ClientSize = new Size(470, 490);
         Font = new Font("Segoe UI", 9.5f);
 
         var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(14, 10, 14, 4) };
@@ -506,6 +516,26 @@ public class ProgramDialog : Form
         Row("Приложение (.exe)", appPanel);
 
         Row("Аргументы ({port})", tbArgs);
+
+        // режим трафика: весь через прокси или только сайты из списка (PAC)
+        var cbRoute = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        cbRoute.Items.AddRange(new object[] { "Весь через прокси", "Только сайты из списка" });
+        cbRoute.SelectedIndex = 0;
+        Row("Трафик", cbRoute);
+
+        var tbDomains = new TextBox
+        {
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            Font = new Font("Consolas", 9f),
+            Height = 78,
+            Dock = DockStyle.Fill,
+        };
+        var lblDomains = new Label { Text = "Сайты (по одному\nв строке):\ngoogle.com\n*.googleapis.com", Anchor = AnchorStyles.Left, AutoSize = true, ForeColor = Color.DimGray, Font = new Font("Segoe UI", 8.5f) };
+        table.Controls.Add(lblDomains, 0, table.RowCount);
+        table.Controls.Add(tbDomains, 1, table.RowCount);
+        table.RowCount++;
+
         chkFailover.Text = "⟳ Автопереключение на другой прокси, если этот упал";
         chkFailover.AutoSize = true;
         table.Controls.Add(chkFailover, 1, table.RowCount);
@@ -513,8 +543,9 @@ public class ProgramDialog : Form
 
         var hint = new Label
         {
-            Text = "«▶ Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server работает для Chromium-приложений: Chrome, Edge, Antigravity).",
-            Dock = DockStyle.Fill,
+            Text = "«▶ Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server работает для Chromium-приложений: Chrome, Edge, Antigravity). Режим «Только сайты» подменяет --proxy-server на PAC-файл — работает в Chromium-приложениях, остальной трафик пойдёт напрямую.",
+            AutoSize = true,
+            MaximumSize = new Size(300, 0),
             ForeColor = Color.DimGray,
             Font = new Font("Segoe UI", 8.5f),
         };
@@ -543,6 +574,8 @@ public class ProgramDialog : Form
             tbApp.Text = editing.AppPath;
             tbArgs.Text = editing.LaunchArgs;
             chkFailover.Checked = editing.AutoFailover;
+            cbRoute.SelectedIndex = editing.RouteMode == "domains" ? 1 : 0;
+            tbDomains.Text = string.Join(Environment.NewLine, editing.Domains);
             if (editing.ProxyId != null)
             {
                 var idx = m.Proxies.FindIndex(p => p.Id == editing.ProxyId);
@@ -564,6 +597,11 @@ public class ProgramDialog : Form
             g.AppPath = tbApp.Text.Trim();
             g.LaunchArgs = tbArgs.Text;
             g.AutoFailover = chkFailover.Checked;
+            g.RouteMode = cbRoute.SelectedIndex == 1 ? "domains" : "all";
+            g.Domains = tbDomains.Lines
+                .Select(l => l.Trim())
+                .Where(l => l.Length > 0)
+                .ToList();
             Result = g;
             DialogResult = DialogResult.OK;
         };

@@ -31,7 +31,46 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
     var appPath: String = ""
     var launchArgs: String = "--proxy-server=http://127.0.0.1:{port}"
     var autoFailover: Bool = true      // при падении прокси автоматически переключить на другой рабочий
+    var routeMode: String = "all"      // all — весь трафик через прокси | domains — только сайты из списка
+    var domains: [String] = []         // сайты для режима domains
     var running: Bool = false          // рантайм-статус, не сохраняется осмысленно
+
+    static let defaultArgs = "--proxy-server=http://127.0.0.1:{port}"
+
+    // пользовательский декодер — чтобы старые конфиги без routeMode/domains читались
+    init(id: UUID = UUID(), name: String = "", localPort: Int = 8848, proxyId: UUID? = nil,
+         appPath: String = "", launchArgs: String = ProgramConfig.defaultArgs,
+         autoFailover: Bool = true, routeMode: String = "all", domains: [String] = [],
+         running: Bool = false) {
+        self.id = id
+        self.name = name
+        self.localPort = localPort
+        self.proxyId = proxyId
+        self.appPath = appPath
+        self.launchArgs = launchArgs
+        self.autoFailover = autoFailover
+        self.routeMode = routeMode
+        self.domains = domains
+        self.running = running
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, localPort, proxyId, appPath, launchArgs, autoFailover, routeMode, domains
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        localPort = try c.decodeIfPresent(Int.self, forKey: .localPort) ?? 8848
+        proxyId = try c.decodeIfPresent(UUID.self, forKey: .proxyId)
+        appPath = try c.decodeIfPresent(String.self, forKey: .appPath) ?? ""
+        launchArgs = try c.decodeIfPresent(String.self, forKey: .launchArgs) ?? ProgramConfig.defaultArgs
+        autoFailover = try c.decodeIfPresent(Bool.self, forKey: .autoFailover) ?? true
+        routeMode = try c.decodeIfPresent(String.self, forKey: .routeMode) ?? "all"
+        domains = try c.decodeIfPresent([String].self, forKey: .domains) ?? []
+        running = false
+    }
 }
 
 struct AppSettings: Codable, Equatable {
@@ -93,6 +132,63 @@ final class BridgeManager: ObservableObject {
         appendLog("AIVA Proxy Bridge запущен. Мосты продолжают работать, даже если закрыть окно.")
         appendLog("Автопроверка прокси каждые \(settings.healthIntervalSec) сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: \(settings.autoRestartGost ? "до \(settings.gostMaxRetries)" : "выключены").")
         startHealthMonitor()
+        adoptRunningGosts()
+    }
+
+    // MARK: подбор мостов от прошлых запусков (gost живут дольше приложения)
+
+    private var adoptedIds: Set<UUID> = []
+
+    private func adoptRunningGosts() {
+        for i in programs.indices {
+            let port = programs[i].localPort
+            guard let pid = Self.pidListening(port) else { continue }
+            let cmd = Self.commandLine(pid)
+            guard cmd.lowercased().contains("gost") else {
+                appendLog("⚠️ Порт \(port) занят чужим процессом (pid \(pid)), не gost — мост «\(programs[i].name)» не запустить, освободи порт.")
+                continue
+            }
+            adoptedIds.insert(programs[i].id)
+            desired[programs[i].id] = true
+            markRunning(programs[i].id, true)
+            // синхронизируем выбранный прокси с реально запущенным gost (флаг -F ...)
+            if let range = cmd.range(of: "-F "),
+               let url = cmd[range.upperBound...].split(separator: " ").first,
+               let comps = URLComponents(string: String(url)), let host = comps.host {
+                if let j = proxies.firstIndex(where: { $0.host == host && $0.port == (comps.port ?? 1080) }) {
+                    programs[i].proxyId = proxies[j].id
+                }
+            }
+            appendLog("Принят работающий мост «\(programs[i].name)»: 127.0.0.1:\(port) (запущен раньше, gost pid \(pid))")
+        }
+        if !adoptedIds.isEmpty { save() }
+    }
+
+    static func pidListening(_ port: Int) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        p.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        try? p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return s.split(separator: "\n").first.map(String.init)
+    }
+
+    static func commandLine(_ pid: String) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-p", pid, "-o", "command="]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        try? p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     // MARK: настройки
@@ -252,10 +348,11 @@ final class BridgeManager: ObservableObject {
     func upsertProgram(_ pg: ProgramConfig) {
         if let i = programs.firstIndex(where: { $0.id == pg.id }) {
             programs[i] = pg
-            if procs[pg.id] == nil { programs[i].running = false }
+            if procs[pg.id] == nil && !adoptedIds.contains(pg.id) { programs[i].running = false }
         } else {
             programs.append(pg)
         }
+        if pg.routeMode == "domains" { writePacFile(pg) }
         save()
     }
 
@@ -343,6 +440,23 @@ final class BridgeManager: ObservableObject {
             appendLog("«\(prog.name)»: не выбран прокси — мост не запущен.")
             return
         }
+        // порт занят? если это старый gost — прибиваем и занимаем порт
+        if let pid = Self.pidListening(prog.localPort) {
+            let cmd = Self.commandLine(pid).lowercased()
+            if cmd.contains("gost") {
+                appendLog("Порт \(prog.localPort) занят старым gost (pid \(pid)) — перезапускаю мост на нём.")
+                let kill = Process()
+                kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
+                kill.arguments = [pid]
+                try? kill.run()
+                kill.waitUntilExit()
+                Thread.sleep(forTimeInterval: 0.6)
+                adoptedIds.remove(prog.id)
+            } else {
+                appendLog("✖ Порт \(prog.localPort) занят другим приложением (pid \(pid)) — выбери другой порт в настройках программы.")
+                return
+            }
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: gostPath)
         p.arguments = ["-L", "http://127.0.0.1:\(prog.localPort)", "-F", proxy.upstreamURL]
@@ -400,7 +514,21 @@ final class BridgeManager: ObservableObject {
     func stopBridge(_ prog: ProgramConfig) {
         desired[prog.id] = false
         gostRetries[prog.id] = 0
-        procs[prog.id]?.terminate()
+        if let p = procs[prog.id] {
+            p.terminate()
+        } else if adoptedIds.contains(prog.id) {
+            // мост от прошлого запуска приложения — останавливаем по порту
+            if let pid = Self.pidListening(prog.localPort) {
+                let kill = Process()
+                kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
+                kill.arguments = [pid]
+                try? kill.run()
+                kill.waitUntilExit()
+            }
+            adoptedIds.remove(prog.id)
+            appendLog("Мост «\(prog.name)» остановлен (был запущен раньше).")
+            markRunning(prog.id, false)
+        }
     }
 
     /// Смена прокси на работающем мосту — перезапуск gost на том же порту
@@ -416,6 +544,30 @@ final class BridgeManager: ObservableObject {
     private func markRunning(_ id: UUID, _ v: Bool) {
         if let i = programs.firstIndex(where: { $0.id == id }) { programs[i].running = v }
         NotificationCenter.default.post(name: .bridgeStateChanged, object: nil)
+    }
+
+    // MARK: PAC — режим «только сайты из списка»
+
+    private func pacPath(_ prog: ProgramConfig) -> String {
+        configURL.deletingLastPathComponent().appendingPathComponent("pac-\(prog.localPort).pac").path
+    }
+
+    private func writePacFile(_ prog: ProgramConfig) {
+        let domains = prog.domains.map { d -> String in
+            var s = d.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            for pref in ["http://", "https://", "*.", "www.", "/"] {
+                s = s.replacingOccurrences(of: pref, with: "")
+            }
+            s = s.replacingOccurrences(of: "*", with: "")
+            return s
+        }.filter { !$0.isEmpty }
+        var js = "function FindProxyForURL(url, host) {\n"
+        js += "  var bridge = \"PROXY 127.0.0.1:\(prog.localPort)\";\n"
+        for d in domains {
+            js += "  if (host === \"\(d)\" || shExpMatch(host, \"*.\(d)\")) return bridge;\n"
+        }
+        js += "  return \"DIRECT\";\n}\n"
+        try? js.write(toFile: pacPath(prog), atomically: true, encoding: .utf8)
     }
 
     // MARK: запуск приложения через мост
@@ -455,10 +607,16 @@ final class BridgeManager: ObservableObject {
         }
         env["NO_PROXY"] = "localhost,127.0.0.1"
         p.environment = env
-        let args = prog.launchArgs
+        var args = prog.launchArgs
             .replacingOccurrences(of: "{port}", with: String(prog.localPort))
             .components(separatedBy: .whitespaces)
             .filter { !$0.isEmpty }
+        if prog.routeMode == "domains" {
+            // только сайты из списка: PAC-файл вместо --proxy-server (работает в Chromium-приложениях)
+            writePacFile(prog)
+            args = args.filter { !$0.contains("--proxy-server") }
+            args.append("--proxy-pac-url=file://\(pacPath(prog))")
+        }
         if !args.isEmpty { p.arguments = args }
         do {
             try p.run()
@@ -691,14 +849,13 @@ struct ProgramRow: View {
             .labelsHidden()
             .frame(width: 180)
 
-            Button {
-                m.toggleBridge(p)
-            } label: {
-                Text(p.running ? "Стоп" : "Старт")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(p.running ? .red : .green)
-            .help(p.running ? "Остановить мост" : "Запустить мост")
+            Toggle("", isOn: Binding(
+                get: { m.programs.first(where: { $0.id == p.id })?.running ?? false },
+                set: { _ in m.toggleBridge(p) }
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .help(p.running ? "Галка = мост работает. Сними, чтобы остановить" : "Поставь галку, чтобы запустить мост")
 
             Button {
                 m.launchProgram(p)
@@ -833,6 +990,8 @@ struct ProgramSheet: View {
     @State private var appPath: String
     @State private var launchArgs: String
     @State private var autoFailover: Bool
+    @State private var routeMode: String
+    @State private var domainsText: String
 
     static let portFormatter: NumberFormatter = {
         let f = NumberFormatter()
@@ -848,6 +1007,8 @@ struct ProgramSheet: View {
         _appPath = State(initialValue: editing?.appPath ?? "")
         _launchArgs = State(initialValue: editing?.launchArgs ?? "--proxy-server=http://127.0.0.1:{port}")
         _autoFailover = State(initialValue: editing?.autoFailover ?? true)
+        _routeMode = State(initialValue: editing?.routeMode ?? "all")
+        _domainsText = State(initialValue: editing?.domains.joined(separator: "\n") ?? "")
     }
 
     var body: some View {
@@ -895,8 +1056,26 @@ struct ProgramSheet: View {
                     }
                 }
                 TextField("Аргументы запуска, {port} = порт моста", text: $launchArgs)
+                Picker("Трафик", selection: $routeMode) {
+                    Text("Весь через прокси").tag("all")
+                    Text("Только сайты из списка").tag("domains")
+                }
+                if routeMode == "domains" {
+                    VStack(alignment: .leading, spacing: 2) {
+                        TextEditor(text: $domainsText)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(height: 88)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
+                            )
+                        Text("По одному в строке: google.com, *.googleapis.com, gstatic.com — остальной трафик пойдёт напрямую.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Toggle("⟳ Автопереключение на другой прокси, если этот упал", isOn: $autoFailover)
-                Text("«Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (для Chromium-приложений типа Antigravity/Chrome работает --proxy-server). Аргументы можно очистить, если программа берёт прокси только из окружения.")
+                Text("«Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server для Chromium-приложений). Режим «Только сайты» подменяет --proxy-server на PAC-файл — работает в Chromium-приложениях (Chrome, Antigravity, Edge, Claude); обычный весь трафик — для всех программ.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -912,6 +1091,11 @@ struct ProgramSheet: View {
                     pg.appPath = appPath
                     pg.launchArgs = launchArgs
                     pg.autoFailover = autoFailover
+                    pg.routeMode = routeMode
+                    pg.domains = domainsText
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
                     m.upsertProgram(pg)
                     dismiss()
                 }
@@ -982,6 +1166,13 @@ struct MiniProgramRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
+                Toggle("", isOn: Binding(
+                    get: { m.programs.first(where: { $0.id == p.id })?.running ?? false },
+                    set: { _ in m.toggleBridge(p) }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .help(p.running ? "Галка = мост работает. Сними, чтобы остановить" : "Поставь галку, чтобы запустить мост")
                 Circle().fill(p.running ? .green : .gray).frame(width: 7, height: 7)
                 Text(p.name).fontWeight(.medium)
                 Spacer()
@@ -997,16 +1188,6 @@ struct MiniProgramRow: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: .infinity)
-
-                Button {
-                    m.toggleBridge(p)
-                } label: {
-                    Text(p.running ? "Стоп" : "Старт")
-                        .frame(width: 46)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(p.running ? .red : .green)
-                .controlSize(.small)
 
                 Button {
                     m.launchProgram(p)
