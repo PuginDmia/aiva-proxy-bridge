@@ -75,6 +75,7 @@ public class BridgeManager
     readonly Dictionary<Guid, bool> desired = new();   // мост должен работать
     readonly Dictionary<Guid, int> gostRetries = new();
     readonly HashSet<Guid> adoptedIds = new();         // мосты от прошлых запусков приложения
+    bool initDone;                                     // события не шлём, пока синглтон не доинициализирован
     bool isChecking;
     System.Threading.Timer? healthTimer;
     readonly object logLock = new();
@@ -100,6 +101,7 @@ public class BridgeManager
         AppendLog("AIVA Proxy Bridge запущен. Мосты продолжают работать, даже если закрыть окно.");
         AppendLog($"Автопроверка прокси каждые {Settings.HealthIntervalSec} сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: {(Settings.AutoRestartGost ? $"до {Settings.GostMaxRetries}" : "выключены")}.");
         AdoptRunningGosts();
+        initDone = true;
     }
 
     // —— подбор мостов от прошлых запусков (gost живут дольше приложения) ——
@@ -579,7 +581,7 @@ public class BridgeManager
     {
         var i = Programs.FindIndex(x => x.Id == id);
         if (i >= 0) Programs[i].Running = v;
-        BridgeStateChanged?.Invoke();
+        if (initDone) BridgeStateChanged?.Invoke();
     }
 
     // —— запуск приложения через мост ——

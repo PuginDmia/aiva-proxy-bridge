@@ -107,6 +107,7 @@ final class BridgeManager: ObservableObject {
     private var isChecking = false
     private var desired: [UUID: Bool] = [:]   // мост должен работать (включён пользователем)
     private var gostRetries: [UUID: Int] = [:]
+    private var initDone = false              // уведомления не шлём, пока синглтон не доинициализирован
     var settings = AppSettings()
 
     var gostPath: String {
@@ -133,6 +134,7 @@ final class BridgeManager: ObservableObject {
         appendLog("Автопроверка прокси каждые \(settings.healthIntervalSec) сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: \(settings.autoRestartGost ? "до \(settings.gostMaxRetries)" : "выключены").")
         startHealthMonitor()
         adoptRunningGosts()
+        initDone = true
     }
 
     // MARK: подбор мостов от прошлых запусков (gost живут дольше приложения)
@@ -543,7 +545,9 @@ final class BridgeManager: ObservableObject {
 
     private func markRunning(_ id: UUID, _ v: Bool) {
         if let i = programs.firstIndex(where: { $0.id == id }) { programs[i].running = v }
-        NotificationCenter.default.post(name: .bridgeStateChanged, object: nil)
+        if initDone {
+            NotificationCenter.default.post(name: .bridgeStateChanged, object: nil)
+        }
     }
 
     // MARK: PAC — режим «только сайты из списка»
@@ -1291,7 +1295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem = item
 
         NotificationCenter.default.addObserver(forName: .bridgeStateChanged, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshStatusIcon()
+            // асинхронно: во время первого доступа к BridgeManager.shared пост из init не должен
+            // синхронно лезть обратно в ещё не созданный синглтон (dispatch_once краш)
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshStatusIcon()
+            }
         }
         refreshStatusIcon()
     }
