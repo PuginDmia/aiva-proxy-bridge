@@ -1,0 +1,1086 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+// MARK: — Модели
+
+struct ProxyConfig: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var name: String = ""
+    var scheme: String = "socks5"      // socks5 | http
+    var host: String = ""
+    var port: Int = 1080
+    var user: String = ""
+    var pass: String = ""
+    var lastTest: String = ""          // результат проверки: "1.2.3.4 · 230 мс"
+    var alive: Bool?
+    var country: String = ""           // код страны выходного IP, например US
+
+    var upstreamURL: String {
+        let auth = user.isEmpty ? "" : "\(user):\(pass)@"
+        return "\(scheme)://\(auth)\(host):\(port)"
+    }
+    var display: String { "\(host):\(port)" }
+}
+
+struct ProgramConfig: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var name: String = ""
+    var localPort: Int = 8848
+    var proxyId: UUID?
+    var appPath: String = ""
+    var launchArgs: String = "--proxy-server=http://127.0.0.1:{port}"
+    var autoFailover: Bool = true      // при падении прокси автоматически переключить на другой рабочий
+    var running: Bool = false          // рантайм-статус, не сохраняется осмысленно
+}
+
+struct AppConfig: Codable {
+    var proxies: [ProxyConfig] = []
+    var programs: [ProgramConfig] = []
+}
+
+extension Notification.Name {
+    static let bridgeStateChanged = Notification.Name("BridgeStateChanged")
+}
+
+// MARK: — Менеджер мостов
+
+final class BridgeManager: ObservableObject {
+    static let shared = BridgeManager()
+
+    @Published var proxies: [ProxyConfig] = []
+    @Published var programs: [ProgramConfig] = []
+    @Published var logText: String = ""
+
+    let configURL: URL
+    private var procs: [UUID: Process] = [:]
+    private var healthTimer: Timer?
+    private var failCounts: [UUID: Int] = [:]
+    private var aliveState: [UUID: Bool] = [:]
+    private var isChecking = false
+    static let healthInterval: TimeInterval = 60
+
+    var gostPath: String {
+        let p = NSString(string: "~/.local/bin/gost").expandingTildeInPath
+        return FileManager.default.fileExists(atPath: p) ? p : "/usr/local/bin/gost"
+    }
+
+    private init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ProxyBridge", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        configURL = dir.appendingPathComponent("config.json")
+
+        if let data = try? Data(contentsOf: configURL),
+           let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) {
+            proxies = cfg.proxies
+            programs = cfg.programs
+            for i in programs.indices { programs[i].running = false }
+        } else {
+            importLegacy()
+        }
+        appendLog("AIVA Proxy Bridge запущен. Мосты продолжают работать, даже если закрыть окно.")
+        appendLog("Автопроверка прокси каждые \(Int(Self.healthInterval)) сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий.")
+        startHealthMonitor()
+    }
+
+    // MARK: автопроверка и failover
+
+    func startHealthMonitor() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkAll() }
+        healthTimer = Timer.scheduledTimer(withTimeInterval: Self.healthInterval, repeats: true) { [weak self] _ in
+            self?.checkAll()
+        }
+    }
+
+    func checkAll() {
+        guard !isChecking else { return }
+        isChecking = true
+        for p in proxies { testProxy(p) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.isChecking = false }
+    }
+
+    /// Итог проверки: счётчики подряд идущих неудач и решение о переключении
+    private func handleCheckResult(_ id: UUID, _ alive: Bool, _ proxyDisplay: String) {
+        let wasAlive = aliveState[id]
+        if alive {
+            failCounts[id] = 0
+            if wasAlive == false {
+                appendLog("Прокси \(proxyDisplay) снова работает.")
+            }
+        } else {
+            failCounts[id, default: 0] += 1
+            if failCounts[id] == 2 {
+                failoverFrom(id)
+            }
+        }
+        aliveState[id] = alive
+    }
+
+    /// Прокси упал (2 проверки подряд) → у всех программ с авто-переключением выбрать другой рабочий прокси
+    private func failoverFrom(_ deadId: UUID) {
+        guard let dead = proxies.first(where: { $0.id == deadId }) else { return }
+        let targets = programs.filter { $0.autoFailover && $0.proxyId == deadId }
+        guard !targets.isEmpty else {
+            appendLog("Прокси \(dead.display) не отвечает.")
+            return
+        }
+        guard let repl = proxies.first(where: { $0.id != deadId && $0.alive == true }) else {
+            appendLog("⚠️ Прокси \(dead.display) не отвечает, а рабочих запасных нет — мосты оставлены как есть.")
+            return
+        }
+        for prog in targets {
+            if let i = programs.firstIndex(where: { $0.id == prog.id }) {
+                programs[i].proxyId = repl.id
+            }
+            save()
+            if procs[prog.id] != nil {
+                restartBridge(prog.id)
+                appendLog("🔀 «\(prog.name)»: \(dead.display) не отвечает → мост переключён на \(repl.display)\(repl.country.isEmpty ? "" : " (\(repl.country))")")
+            } else {
+                appendLog("«\(prog.name)»: \(dead.display) не отвечает → выбран \(repl.display) (мост ещё не запущен)")
+            }
+        }
+    }
+
+    // MARK: журнал
+
+    func appendLog(_ s: String) {
+        let line = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return }
+        logText += line + "\n"
+        if logText.count > 20000 { logText = String(logText.suffix(12000)) }
+    }
+
+    // MARK: сохранение
+
+    func save() {
+        let cfg = AppConfig(proxies: proxies, programs: programs)
+        if let data = try? JSONEncoder().encode(cfg) {
+            try? data.write(to: configURL, options: .atomic)
+        }
+    }
+
+    /// Первый запуск: импорт из старого gost-bridge (~/.local/share/gost-bridge/proxies.txt)
+    private func importLegacy() {
+        let path = NSString(string: "~/.local/share/gost-bridge/proxies.txt").expandingTildeInPath
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        var n = 1
+        for line in text.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty, !t.hasPrefix("#"),
+                  let c = URLComponents(string: t), let host = c.host else { continue }
+            proxies.append(ProxyConfig(
+                name: "Прокси \(n)",
+                scheme: c.scheme ?? "socks5",
+                host: host,
+                port: c.port ?? 1080,
+                user: c.user ?? "",
+                pass: c.password ?? ""))
+            n += 1
+        }
+        if !proxies.isEmpty {
+            var pg = ProgramConfig(name: "Antigravity", localPort: 8848, proxyId: proxies[0].id)
+            pg.appPath = Self.appPathIfExists(["/Applications/Antigravity.app", "/Applications/Antigravity IDE.app"])
+            programs.append(pg)
+            var ch = ProgramConfig(name: "Chrome", localPort: 8849, proxyId: proxies[0].id)
+            ch.appPath = Self.appPathIfExists(["/Applications/Google Chrome.app"])
+            programs.append(ch)
+            save()
+            appendLog("Импортировано \(proxies.count) прокси из старого gost-bridge.")
+        }
+    }
+
+    static func appPathIfExists(_ paths: [String]) -> String {
+        paths.first { FileManager.default.fileExists(atPath: $0) } ?? ""
+    }
+
+    // MARK: прокси — правки
+
+    func upsertProxy(_ p: ProxyConfig) {
+        if let i = proxies.firstIndex(where: { $0.id == p.id }) {
+            proxies[i] = p
+        } else {
+            proxies.append(p)
+        }
+        save()
+    }
+
+    func deleteProxy(_ p: ProxyConfig) {
+        proxies.removeAll { $0.id == p.id }
+        for i in programs.indices where programs[i].proxyId == p.id { programs[i].proxyId = nil }
+        save()
+    }
+
+    // MARK: программы — правки
+
+    func upsertProgram(_ pg: ProgramConfig) {
+        if let i = programs.firstIndex(where: { $0.id == pg.id }) {
+            programs[i] = pg
+            if procs[pg.id] == nil { programs[i].running = false }
+        } else {
+            programs.append(pg)
+        }
+        save()
+    }
+
+    func deleteProgram(_ pg: ProgramConfig) {
+        procs[pg.id]?.terminate()
+        procs[pg.id] = nil
+        programs.removeAll { $0.id == pg.id }
+        save()
+    }
+
+    // MARK: проверка прокси (curl через прокси → выходной IP и страна)
+
+    func testProxy(_ proxy: ProxyConfig) {
+        let id = proxy.id
+        setTest(id, "проверяю…", nil, keepCountry: true)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let t0 = Date()
+            let ip = self.curlThrough(proxy, url: "https://api.ipify.org", timeout: "10")
+            DispatchQueue.main.async {
+                if let ip, ip.contains(".") {
+                    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                    let cc = self.curlThrough(proxy, url: "http://ip-api.com/json/?fields=countryCode", timeout: "8")
+                        .flatMap { s -> String? in
+                            guard let d = s.data(using: .utf8),
+                                  let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+                            return j["countryCode"] as? String
+                        }
+                    self.setTest(id, "\(ip) · \(ms) мс", true, country: cc, keepCountry: false)
+                    self.appendLog("Проверка \(proxy.display): OK, выходной IP \(ip)\(cc.map { " (\($0))" } ?? ""), \(ms) мс")
+                    self.handleCheckResult(id, true, proxy.display)
+                } else {
+                    self.setTest(id, "не отвечает", false, country: nil, keepCountry: true)
+                    self.appendLog("Проверка \(proxy.display): не отвечает")
+                    self.handleCheckResult(id, false, proxy.display)
+                }
+            }
+        }
+    }
+
+    /// Один curl через прокси, блокирующий — вызывать не с главного потока
+    private func curlThrough(_ proxy: ProxyConfig, url: String, timeout: String) -> String? {
+        let scheme = proxy.scheme == "socks5" ? "socks5h" : "http"
+        let proxyArg = scheme + String(proxy.upstreamURL.dropFirst(proxy.scheme.count))
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        p.arguments = ["-s", "--max-time", timeout, "-x", proxyArg, url]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        do {
+            try p.run()
+            let d = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
+            return String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return nil
+        }
+    }
+
+    private func setTest(_ id: UUID, _ s: String, _ ok: Bool?, country: String? = nil, keepCountry: Bool = false) {
+        if let i = proxies.firstIndex(where: { $0.id == id }) {
+            proxies[i].lastTest = s
+            proxies[i].alive = ok
+            if !keepCountry {
+                proxies[i].country = country ?? ""
+            } else if let country {
+                proxies[i].country = country
+            }
+        }
+    }
+
+    // MARK: мосты (gost)
+
+    func toggleBridge(_ prog: ProgramConfig) {
+        if procs[prog.id] != nil { stopBridge(prog) } else { startBridge(prog) }
+    }
+
+    func startBridge(_ prog: ProgramConfig) {
+        guard procs[prog.id] == nil else { return }
+        guard let proxy = proxies.first(where: { $0.id == prog.proxyId }) else {
+            appendLog("«\(prog.name)»: не выбран прокси — мост не запущен.")
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: gostPath)
+        p.arguments = ["-L", "http://127.0.0.1:\(prog.localPort)", "-F", proxy.upstreamURL]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            if !data.isEmpty, let s = String(data: data, encoding: .utf8) {
+                DispatchQueue.main.async { self?.appendLog(s) }
+            }
+        }
+        let id = prog.id
+        p.terminationHandler = { [weak self] proc in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                self?.procs[id] = nil
+                self?.markRunning(id, false)
+                self?.appendLog("Мост остановлен: 127.0.0.1:\(prog.localPort) (код \(proc.terminationStatus))")
+            }
+        }
+        do {
+            try p.run()
+            procs[id] = p
+            markRunning(id, true)
+            appendLog("Мост запущен: 127.0.0.1:\(prog.localPort) → \(proxy.scheme)://\(proxy.display) («\(prog.name)»)")
+        } catch {
+            appendLog("Ошибка запуска gost: \(error.localizedDescription)")
+        }
+    }
+
+    func stopBridge(_ prog: ProgramConfig) {
+        procs[prog.id]?.terminate()
+    }
+
+    /// Смена прокси на работающем мосту — перезапуск gost на том же порту
+    func restartBridge(_ id: UUID) {
+        procs[id]?.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.procs[id] == nil,
+                  let prog = self.programs.first(where: { $0.id == id }) else { return }
+            self.startBridge(prog)
+        }
+    }
+
+    private func markRunning(_ id: UUID, _ v: Bool) {
+        if let i = programs.firstIndex(where: { $0.id == id }) { programs[i].running = v }
+        NotificationCenter.default.post(name: .bridgeStateChanged, object: nil)
+    }
+
+    // MARK: запуск приложения через мост
+
+    func launchProgram(_ prog: ProgramConfig) {
+        guard procs[prog.id] != nil else {
+            appendLog("«\(prog.name)»: сначала запусти мост, потом приложение.")
+            return
+        }
+        guard !prog.appPath.isEmpty else {
+            appendLog("«\(prog.name)»: не указано приложение.")
+            return
+        }
+        var exeURL: URL?
+        if prog.appPath.hasSuffix(".app") {
+            if let b = Bundle(url: URL(fileURLWithPath: prog.appPath)) {
+                exeURL = b.executableURL
+            }
+            if exeURL == nil {
+                let bin = (prog.appPath as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
+                exeURL = URL(fileURLWithPath: prog.appPath + "/Contents/MacOS/" + bin)
+            }
+        } else {
+            exeURL = URL(fileURLWithPath: prog.appPath)
+        }
+        guard let url = exeURL, FileManager.default.fileExists(atPath: url.path) else {
+            appendLog("«\(prog.name)»: не найден исполняемый файл приложения.")
+            return
+        }
+
+        let p = Process()
+        p.executableURL = url
+        let bridge = "http://127.0.0.1:\(prog.localPort)"
+        var env = ProcessInfo.processInfo.environment
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            env[k] = bridge
+        }
+        env["NO_PROXY"] = "localhost,127.0.0.1"
+        p.environment = env
+        let args = prog.launchArgs
+            .replacingOccurrences(of: "{port}", with: String(prog.localPort))
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+        if !args.isEmpty { p.arguments = args }
+        do {
+            try p.run()
+            appendLog("Запущено приложение «\(prog.name)» через мост \(bridge).")
+        } catch {
+            appendLog("Ошибка запуска «\(prog.name)»: \(error.localizedDescription)")
+        }
+    }
+
+    func copyBridgeAddress(_ prog: ProgramConfig) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("http://127.0.0.1:\(prog.localPort)", forType: .string)
+        appendLog("Адрес моста «\(prog.name)» скопирован.")
+    }
+}
+
+// MARK: — Главный экран
+
+struct ContentView: View {
+    @ObservedObject var m = BridgeManager.shared
+    @State private var proxyEditor: ProxyConfig?
+    @State private var showProxySheet = false
+    @State private var programEditor: ProgramConfig?
+    @State private var showProgramSheet = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                proxyPane
+                    .frame(minWidth: 400, maxWidth: 500)
+                Divider()
+                programPane
+            }
+            Divider()
+            logPane
+        }
+        .frame(minWidth: 1080, minHeight: 640)
+        .sheet(isPresented: $showProxySheet) { ProxySheet(editing: proxyEditor) }
+        .sheet(isPresented: $showProgramSheet) { ProgramSheet(editing: programEditor) }
+    }
+
+    // MARK: панель прокси
+
+    private var proxyPane: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Прокси").font(.headline)
+                Spacer()
+                Button {
+                    for p in m.proxies { m.testProxy(p) }
+                } label: {
+                    Label("Проверить все", systemImage: "bolt.horizontal")
+                }
+                Button {
+                    proxyEditor = nil
+                    showProxySheet = true
+                } label: {
+                    Label("Добавить", systemImage: "plus")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+
+            if m.proxies.isEmpty {
+                VStack(spacing: 6) {
+                    Text("Прокси пока нет").foregroundStyle(.secondary)
+                    Text("Добавь SOCKS5 или HTTP прокси — это серверы, через которые пойдёт трафик.").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach($m.proxies) { $p in
+                        ProxyRow(
+                            p: $p,
+                            onTest: { m.testProxy(p) },
+                            onEdit: { proxyEditor = p; showProxySheet = true },
+                            onDelete: { m.deleteProxy(p) })
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+
+    // MARK: панель программ
+
+    private var programPane: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Программы").font(.headline)
+                Spacer()
+                Text("Мост = локальный порт, который смотрит на выбранный прокси").font(.caption).foregroundStyle(.secondary)
+                Button {
+                    programEditor = nil
+                    showProgramSheet = true
+                } label: {
+                    Label("Добавить", systemImage: "plus")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+
+            if m.programs.isEmpty {
+                VStack(spacing: 6) {
+                    Text("Программ пока нет").foregroundStyle(.secondary)
+                    Text("Добавь приложение (например Antigravity) и укажи порт моста.").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach($m.programs) { $p in
+                        ProgramRow(
+                            p: $p,
+                            proxies: m.proxies,
+                            onEdit: { programEditor = p; showProgramSheet = true },
+                            onDelete: { m.deleteProgram(p) })
+                        .onChange(of: p.proxyId) { _ in
+                            m.save()
+                            if p.running { m.restartBridge(p.id) }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+
+    // MARK: журнал
+
+    private var logPane: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Журнал").font(.headline)
+                Spacer()
+                Text("gost: \(m.gostPath)").font(.caption2).foregroundStyle(.secondary)
+            }
+            ScrollViewReader { r in
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        Text(m.logText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                        Color.clear.frame(height: 1).id("logBottom")
+                    }
+                }
+                .onChange(of: m.logText) { _ in r.scrollTo("logBottom") }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .frame(height: 150)
+    }
+}
+
+// MARK: — Строки списков
+
+struct ProxyRow: View {
+    @Binding var p: ProxyConfig
+    let onTest: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    private var dotColor: Color {
+        guard let a = p.alive else { return .gray }
+        return a ? .green : .red
+    }
+
+    /// Флаг по коду страны (🇺🇸 из "US")
+    static func flag(_ cc: String) -> String {
+        guard cc.count == 2 else { return "" }
+        let base: UInt32 = 0x1F1E6
+        var s = ""
+        for ch in cc.uppercased().unicodeScalars {
+            guard let scalar = UnicodeScalar(base + ch.value - 65) else { return "" }
+            s.unicodeScalars.append(scalar)
+        }
+        return s
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(dotColor).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(p.name.isEmpty ? p.display : p.name).fontWeight(.medium)
+                Text("\(p.scheme.uppercased()) · \(p.display)\(p.user.isEmpty ? "" : " · авторизация")\(p.country.isEmpty ? "" : " · \(Self.flag(p.country)) \(p.country)")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(p.lastTest.isEmpty ? "не проверен" : p.lastTest)
+                .font(.caption)
+                .foregroundColor(p.alive == true ? .green : (p.alive == false ? .red : nil))
+            Button(action: onTest) { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.borderless).help("Проверить: выходной IP и задержка")
+            Button(action: onEdit) { Image(systemName: "pencil") }
+                .buttonStyle(.borderless).help("Изменить")
+            Button(action: onDelete) { Image(systemName: "trash") }
+                .buttonStyle(.borderless).help("Удалить")
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct ProgramRow: View {
+    @Binding var p: ProgramConfig
+    let proxies: [ProxyConfig]
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+    @ObservedObject var m = BridgeManager.shared
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(p.running ? .green : .gray).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(p.name).fontWeight(.medium)
+                Text("мост: 127.0.0.1:\(p.localPort)\(p.autoFailover ? " · ⟳ авто" : "")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Picker("", selection: $p.proxyId) {
+                Text("— прокси не выбран —").tag(UUID?.none)
+                ForEach(proxies) { px in
+                    Text(px.name).tag(UUID?.some(px.id))
+                }
+            }
+            .labelsHidden()
+            .frame(width: 180)
+
+            Button {
+                m.toggleBridge(p)
+            } label: {
+                Text(p.running ? "Стоп" : "Старт")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(p.running ? .red : .green)
+            .help(p.running ? "Остановить мост" : "Запустить мост")
+
+            Button {
+                m.launchProgram(p)
+            } label: {
+                Label("Приложение", systemImage: "play")
+            }
+            .disabled(p.appPath.isEmpty)
+            .help("Запустить приложение через мост (с HTTP_PROXY и --proxy-server)")
+
+            Button {
+                m.copyBridgeAddress(p)
+            } label: {
+                Image(systemName: "doc.on.doc")
+            }
+            .buttonStyle(.borderless)
+            .help("Скопировать адрес моста — вписать в настройки программы вручную")
+
+            Button(action: onEdit) { Image(systemName: "pencil") }
+                .buttonStyle(.borderless).help("Изменить")
+            Button(action: onDelete) { Image(systemName: "trash") }
+                .buttonStyle(.borderless).help("Удалить")
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: — Форма прокси
+
+struct ProxySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var m = BridgeManager.shared
+    let editing: ProxyConfig?
+
+    @State private var name: String
+    @State private var scheme: String
+    @State private var host: String
+    @State private var port: Int
+    @State private var user: String
+    @State private var pass: String
+
+    static let portFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.allowsFloats = false
+        return f
+    }()
+
+    init(editing: ProxyConfig?) {
+        self.editing = editing
+        _name = State(initialValue: editing?.name ?? "")
+        _scheme = State(initialValue: editing?.scheme ?? "socks5")
+        _host = State(initialValue: editing?.host ?? "")
+        _port = State(initialValue: editing?.port ?? 1080)
+        _user = State(initialValue: editing?.user ?? "")
+        _pass = State(initialValue: editing?.pass ?? "")
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text(editing == nil ? "Новый прокси" : "Изменить прокси").font(.headline)
+            Form {
+                TextField("Название", text: $name)
+                Picker("Тип", selection: $scheme) {
+                    Text("SOCKS5").tag("socks5")
+                    Text("HTTP").tag("http")
+                }
+                .pickerStyle(.segmented)
+                TextField("Хост, например 45.154.59.247", text: $host)
+                TextField("Порт", value: $port, formatter: Self.portFormatter)
+                TextField("Логин (если есть)", text: $user)
+                SecureField("Пароль (если есть)", text: $pass)
+            }
+            .frame(width: 400)
+            HStack {
+                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Сохранить") {
+                    var p = editing ?? ProxyConfig()
+                    p.name = name.isEmpty ? host : name
+                    p.scheme = scheme
+                    p.host = host
+                    p.port = port
+                    p.user = user
+                    p.pass = pass
+                    p.lastTest = ""
+                    p.alive = nil
+                    m.upsertProxy(p)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(host.isEmpty || port <= 0)
+            }
+            .frame(width: 400)
+        }
+        .padding()
+    }
+}
+
+// MARK: — Форма программы
+
+struct ProgramSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var m = BridgeManager.shared
+    let editing: ProgramConfig?
+
+    @State private var name: String
+    @State private var localPort: Int
+    @State private var proxyId: UUID?
+    @State private var appPath: String
+    @State private var launchArgs: String
+    @State private var autoFailover: Bool
+
+    static let portFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.allowsFloats = false
+        return f
+    }()
+
+    init(editing: ProgramConfig?) {
+        self.editing = editing
+        _name = State(initialValue: editing?.name ?? "")
+        _localPort = State(initialValue: editing?.localPort ?? 8850)
+        _proxyId = State(initialValue: editing?.proxyId)
+        _appPath = State(initialValue: editing?.appPath ?? "")
+        _launchArgs = State(initialValue: editing?.launchArgs ?? "--proxy-server=http://127.0.0.1:{port}")
+        _autoFailover = State(initialValue: editing?.autoFailover ?? true)
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text(editing == nil ? "Новая программа" : "Изменить программу").font(.headline)
+            Form {
+                TextField("Название, например Antigravity", text: $name)
+                TextField("Локальный порт моста", value: $localPort, formatter: Self.portFormatter)
+                Picker("Прокси", selection: $proxyId) {
+                    Text("— не выбран —").tag(UUID?.none)
+                    ForEach(m.proxies) { px in
+                        Text(px.name).tag(UUID?.some(px.id))
+                    }
+                }
+                HStack {
+                    TextField("Приложение (.app)", text: $appPath)
+                    Button("Выбрать…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = false
+                        panel.allowedContentTypes = [.application]
+                        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+                        if panel.runModal() == .OK, let u = panel.url {
+                            appPath = u.path
+                        }
+                    }
+                }
+                TextField("Аргументы запуска, {port} = порт моста", text: $launchArgs)
+                Toggle("⟳ Автопереключение на другой прокси, если этот упал", isOn: $autoFailover)
+                Text("«Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (для Chromium-приложений типа Antigravity/Chrome работает --proxy-server). Аргументы можно очистить, если программа берёт прокси только из окружения.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 480)
+            HStack {
+                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Сохранить") {
+                    var pg = editing ?? ProgramConfig()
+                    pg.name = name
+                    pg.localPort = localPort
+                    pg.proxyId = proxyId
+                    pg.appPath = appPath
+                    pg.launchArgs = launchArgs
+                    pg.autoFailover = autoFailover
+                    m.upsertProgram(pg)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.isEmpty || localPort <= 0)
+            }
+            .frame(width: 480)
+        }
+        .padding()
+    }
+}
+
+// MARK: — Мини-панель (менюбар)
+
+struct MiniPanelView: View {
+    @ObservedObject var m = BridgeManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(m.programs.contains { $0.running } ? Color.green : Color.gray)
+                    .frame(width: 8, height: 8)
+                Text("AIVA Proxy Bridge").font(.headline)
+                Spacer()
+                let running = m.programs.filter { $0.running }.count
+                Text(running > 0 ? "мостов запущено: \(running)" : "мосты выключены")
+                    .font(.caption)
+                    .foregroundColor(running > 0 ? .green : .secondary)
+            }
+            Text("прокси-мост от Дмитрия · AIVA24").font(.caption2).foregroundStyle(.secondary)
+            if m.programs.isEmpty {
+                Text("Программ нет — добавь их в полном окне").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach($m.programs) { $p in
+                MiniProgramRow(p: $p)
+                    .onChange(of: p.proxyId) { _ in
+                        m.save()
+                        if p.running { m.restartBridge(p.id) }
+                    }
+            }
+            Divider()
+            HStack {
+                Button("Полное окно") {
+                    AppDelegate.shared?.showMainWindow()
+                }
+                Spacer()
+                Button("Обновления") {
+                    AppDelegate.shared?.checkUpdates()
+                }
+                Button("Выход") {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 360)
+    }
+}
+
+struct MiniProgramRow: View {
+    @Binding var p: ProgramConfig
+    @ObservedObject var m = BridgeManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle().fill(p.running ? .green : .gray).frame(width: 7, height: 7)
+                Text(p.name).fontWeight(.medium)
+                Spacer()
+                Text(":\(p.localPort)\(p.autoFailover ? " · ⟳" : "")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Picker("", selection: $p.proxyId) {
+                    Text("— нет —").tag(UUID?.none)
+                    ForEach(m.proxies) { px in
+                        Text(px.name).tag(UUID?.some(px.id))
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+
+                Button {
+                    m.toggleBridge(p)
+                } label: {
+                    Text(p.running ? "Стоп" : "Старт")
+                        .frame(width: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(p.running ? .red : .green)
+                .controlSize(.small)
+
+                Button {
+                    m.launchProgram(p)
+                } label: {
+                    Image(systemName: "play")
+                }
+                .controlSize(.small)
+                .disabled(p.appPath.isEmpty)
+                .help("Запустить приложение через мост")
+            }
+        }
+    }
+}
+
+// MARK: — AppDelegate: статус-иконка в меню-баре, окно по запросу
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    static weak var shared: AppDelegate?
+
+    private var statusItem: NSStatusItem?
+    private let popover = NSPopover()
+    private var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
+        NSApp.setActivationPolicy(.accessory) // без иконки в Dock
+        // на случай, если SwiftUI что-то создал — окна при старте быть не должно
+        for w in NSApp.windows where w.isVisible { w.orderOut(nil) }
+
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 360, height: 200)
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = Self.makeStatusIcon(active: false)
+        item.button?.action = #selector(statusClicked)
+        item.button?.target = self
+        statusItem = item
+
+        NotificationCenter.default.addObserver(forName: .bridgeStateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshStatusIcon()
+        }
+        refreshStatusIcon()
+    }
+
+    /// Значок отражает статус: оранжевый — есть запущенные мосты, серый шаблонный — всё выключено
+    private func refreshStatusIcon() {
+        let running = BridgeManager.shared.programs.filter { $0.running }.count
+        statusItem?.button?.image = Self.makeStatusIcon(active: running > 0)
+        statusItem?.button?.toolTip = running > 0
+            ? "AIVA Proxy Bridge — мостов запущено: \(running)"
+            : "AIVA Proxy Bridge — мосты выключены"
+    }
+
+    /// Значок в меню-баре: мини-мост (арка с узлами). Выключен — серый шаблонный (подстраивается под тему),
+    /// включён — фирменный оранжевый.
+    static func makeStatusIcon(active: Bool) -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18))
+        img.lockFocus()
+        let color = active ? NSColor(red: 1.0, green: 0.23, blue: 0.0, alpha: 1) : NSColor.black
+        color.setStroke()
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: CGPoint(x: 9, y: 5.5), radius: 5.2,
+                      startAngle: 0, endAngle: 180, clockwise: false)
+        arc.lineWidth = 2.2
+        arc.lineCapStyle = .round
+        arc.stroke()
+        color.setFill()
+        for cx in [9 - 5.2, 9 + 5.2] {
+            NSBezierPath(ovalIn: NSRect(x: cx - 1.7, y: 3.8, width: 3.4, height: 3.4)).fill()
+        }
+        (active ? NSColor.white : color).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 9 - 1.5, y: 9.2, width: 3, height: 3)).fill()
+        img.unlockFocus()
+        img.isTemplate = !active
+        return img
+    }
+
+    @objc private func statusClicked() {
+        guard let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(button)
+            return
+        }
+        popover.contentViewController = NSHostingController(rootView: MiniPanelView())
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
+    /// Полное окно создаётся и показывается только по запросу
+    func showMainWindow() {
+        if popover.isShown { popover.performClose(nil) }
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 680),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                         backing: .buffered, defer: false)
+        w.title = "AIVA Proxy Bridge"
+        w.contentViewController = NSHostingController(rootView: ContentView())
+        w.isReleasedWhenClosed = false
+        w.center()
+        w.delegate = self
+        window = w
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === window { window = nil }
+    }
+
+    // MARK: обновления с GitHub Releases
+
+    static let repoOwner = "PuginDmia"
+    static let repoName = "aiva-proxy-bridge"
+    static var releasesURL: URL {
+        URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases/latest")!
+    }
+
+    func checkUpdates() {
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let api = "https://api.github.com/repos/\(Self.repoOwner)/\(Self.repoName)/releases/latest"
+            guard let data = self.httpGet(api),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = json["tag_name"] as? String else {
+                self.alert("Обновления", "Не удалось связаться с GitHub. Проверь вручную: \(Self.releasesURL.absoluteString)")
+                return
+            }
+            let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            DispatchQueue.main.async {
+                if Self.isNewer(latest, than: current) {
+                    let a = NSAlert()
+                    a.messageText = "Доступна новая версия \(tag)"
+                    a.informativeText = "Установлена: \(current). Открыть страницу загрузки?"
+                    a.addButton(withTitle: "Открыть")
+                    a.addButton(withTitle: "Позже")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if a.runModal() == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(Self.releasesURL)
+                    }
+                } else {
+                    self.alert("Обновления", "У тебя последняя версия (\(current)).")
+                }
+            }
+        }
+    }
+
+    private func httpGet(_ url: String) -> Data? {
+        guard let u = URL(string: url) else { return nil }
+        return try? Data(contentsOf: u, options: [.uncached])
+    }
+
+    private func alert(_ title: String, _ msg: String) {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = title
+            a.informativeText = msg
+            a.runModal()
+        }
+    }
+
+    /// Сравнение версий вида 1.2.3
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let av = a.split(separator: ".").map { Int($0) ?? 0 }
+        let bv = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(av.count, bv.count) {
+            let x = i < av.count ? av[i] : 0
+            let y = i < bv.count ? bv[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+}
+
+// MARK: — Точка входа: только меню-бар, окно не создаём при старте
+
+@main
+struct ProxyBridgeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+    var body: some Scene {
+        Settings { EmptyView() } // минимальная сцена — без окна при запуске
+    }
+}

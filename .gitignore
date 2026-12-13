@@ -1,0 +1,7 @@
+.DS_Store
+# сборочные артефакты
+ProxyBridge
+AIVAProxyBridge
+*.app/
+dist/
+*.zip
