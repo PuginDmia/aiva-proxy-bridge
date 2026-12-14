@@ -101,6 +101,10 @@ final class BridgeManager: ObservableObject {
 
     let configURL: URL
     private var procs: [UUID: Process] = [:]
+    private let procsLock = NSLock()
+    private func procsGet(_ id: UUID) -> Process? { procsLock.lock(); defer { procsLock.unlock() }; return procs[id] }
+    private func procsContains(_ id: UUID) -> Bool { procsLock.lock(); defer { procsLock.unlock() }; return procs[id] != nil }
+    private func procsSet(_ id: UUID, _ p: Process?) { procsLock.lock(); defer { procsLock.unlock() }; procs[id] = p }
     private var healthTimer: Timer?
     private var failCounts: [UUID: Int] = [:]
     private var aliveState: [UUID: Bool] = [:]
@@ -108,7 +112,9 @@ final class BridgeManager: ObservableObject {
     private var desired: [UUID: Bool] = [:]   // мост должен работать (включён пользователем)
     private var gostRetries: [UUID: Int] = [:]
     private var lastFailoverFor: [UUID: UUID] = [:] // программа → прокси, с которого уже переключались
+    private var lastFailoverAt: [UUID: Date] = [:]  // защита от пинг-понга прокси
     private var initDone = false              // уведомления не шлём, пока синглтон не доинициализирован
+    private let workQueue = DispatchQueue(label: "bridge.work", qos: .userInitiated) // блокирующая работа не на UI-потоке
     var settings = AppSettings()
 
     var gostPath: String {
@@ -253,7 +259,7 @@ final class BridgeManager: ObservableObject {
         guard let repl = proxies.first(where: { $0.id != deadId && $0.alive == true }) else {
             appendLog("⚠️ Прокси \(dead.display) не отвечает, а рабочих запасных нет.")
             if settings.autoRestartGost {
-                for prog in targets where procs[prog.id] != nil {
+                for prog in targets where procsContains(prog.id) {
                     let n = (gostRetries[prog.id] ?? 0) + 1
                     if n <= settings.gostMaxRetries {
                         gostRetries[prog.id] = n
@@ -265,14 +271,17 @@ final class BridgeManager: ObservableObject {
             return
         }
         for prog in targets {
-            // не переключаем одну и ту же программу с одного и того же мёртвого прокси дважды
+            // анти-пинг-понг: одной программе — не чаще раза в 3 минуты
+            if let at = lastFailoverAt[prog.id], Date().timeIntervalSince(at) < 180 { continue }
+            // и не переключаем повторно с того же мёртвого прокси
             guard lastFailoverFor[prog.id] != deadId else { continue }
             lastFailoverFor[prog.id] = deadId
+            lastFailoverAt[prog.id] = Date()
             if let i = programs.firstIndex(where: { $0.id == prog.id }) {
                 programs[i].proxyId = repl.id
             }
             save()
-            let runningSomewhere = procs[prog.id] != nil || adoptedIds.contains(prog.id)
+            let runningSomewhere = procsContains(prog.id) || adoptedIds.contains(prog.id)
             if runningSomewhere {
                 restartBridge(prog.id)
                 appendLog("🔀 «\(prog.name)»: \(dead.display) не отвечает → мост переключён на \(repl.display)\(repl.country.isEmpty ? "" : " (\(repl.country))")")
@@ -356,7 +365,7 @@ final class BridgeManager: ObservableObject {
     func upsertProgram(_ pg: ProgramConfig) {
         if let i = programs.firstIndex(where: { $0.id == pg.id }) {
             programs[i] = pg
-            if procs[pg.id] == nil && !adoptedIds.contains(pg.id) { programs[i].running = false }
+            if !procsContains(pg.id) && !adoptedIds.contains(pg.id) { programs[i].running = false }
         } else {
             programs.append(pg)
         }
@@ -367,8 +376,8 @@ final class BridgeManager: ObservableObject {
     func deleteProgram(_ pg: ProgramConfig) {
         desired[pg.id] = false
         gostRetries[pg.id] = 0
-        procs[pg.id]?.terminate()
-        procs[pg.id] = nil
+        procsGet(pg.id)?.terminate()
+        procsSet(pg.id, nil)
         programs.removeAll { $0.id == pg.id }
         save()
     }
@@ -439,32 +448,42 @@ final class BridgeManager: ObservableObject {
     // MARK: мосты (gost)
 
     func toggleBridge(_ prog: ProgramConfig) {
-        if procs[prog.id] != nil { stopBridge(prog) } else { startBridge(prog) }
+        if procsContains(prog.id) { stopBridge(prog) } else { startBridge(prog) }
     }
 
     func startBridge(_ prog: ProgramConfig) {
-        guard procs[prog.id] == nil else { return }
+        let id = prog.id
+        // блокирующая работа — не на UI-потоке
+        workQueue.async { [weak self] in
+            self?.startBridgeBlocking(id)
+        }
+    }
+
+    private func startBridgeBlocking(_ id: UUID) {
+        guard !procsContains(id) else { return }
+        guard let prog = programs.first(where: { $0.id == id }) else { return }
         guard let proxy = proxies.first(where: { $0.id == prog.proxyId }) else {
-            appendLog("«\(prog.name)»: не выбран прокси — мост не запущен.")
+            DispatchQueue.main.async { self.appendLog("«\(prog.name)»: не выбран прокси — мост не запущен.") }
             return
         }
         // порт занят? если это старый gost — прибиваем и занимаем порт
         if let pid = Self.pidListening(prog.localPort) {
             let cmd = Self.commandLine(pid).lowercased()
             if cmd.contains("gost") {
-                appendLog("Порт \(prog.localPort) занят старым gost (pid \(pid)) — перезапускаю мост на нём.")
+                DispatchQueue.main.async { self.appendLog("Порт \(prog.localPort) занят старым gost (pid \(pid)) — перезапускаю мост на нём.") }
                 let kill = Process()
                 kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
                 kill.arguments = [pid]
                 try? kill.run()
                 kill.waitUntilExit()
                 Thread.sleep(forTimeInterval: 0.6)
-                adoptedIds.remove(prog.id)
+                DispatchQueue.main.async { self.adoptedIds.remove(id) }
             } else {
-                appendLog("✖ Порт \(prog.localPort) занят другим приложением (pid \(pid)) — выбери другой порт в настройках программы.")
+                DispatchQueue.main.async { self.appendLog("✖ Порт \(prog.localPort) занят другим приложением (pid \(pid)) — выбери другой порт в настройках программы.") }
                 return
             }
         }
+        guard !procsContains(id) else { return } // пока убивали, мог запуститься повторно
         let p = Process()
         p.executableURL = URL(fileURLWithPath: gostPath)
         p.arguments = ["-L", "http://127.0.0.1:\(prog.localPort)", "-F", proxy.upstreamURL]
@@ -477,12 +496,11 @@ final class BridgeManager: ObservableObject {
                 DispatchQueue.main.async { self?.appendLog(s) }
             }
         }
-        let id = prog.id
         p.terminationHandler = { [weak self] proc in
             pipe.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.procs[id] = nil
+                self.procsSet(id, nil)
                 self.markRunning(id, false)
                 self.appendLog("Мост остановлен: 127.0.0.1:\(prog.localPort) (код \(proc.terminationStatus))")
                 // ретрай: мост должен работать, но gost умер сам (обрыв, сбой)
@@ -493,71 +511,84 @@ final class BridgeManager: ObservableObject {
                     self.gostRetries[id] = n
                     self.appendLog("↻ «\(prog.name)»: ретрай моста \(n)/\(maxRetries) через 3 сек")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                        guard let self, self.desired[id] == true, self.procs[id] == nil,
-                              let prog = self.programs.first(where: { $0.id == id }) else { return }
-                        self.startBridge(prog)
+                        guard let self, self.desired[id] == true, !self.procsContains(id) else { return }
+                        self.startBridge(ProgramConfig(id: id))
                     }
                 } else if maxRetries > 0 {
-                    self.appendLog("✖ «\(prog.name)»: ретраи моста исчерпаны (\(maxRetries)). Включи снова кнопкой Старт.")
+                    self.appendLog("✖ «\(prog.name)»: ретраи моста исчерпаны (\(maxRetries)). Включи снова галкой.")
                 }
             }
         }
         do {
             try p.run()
-            procs[id] = p
-            markRunning(id, true)
-            desired[id] = true
-            gostRetries[id] = 0
-            // мост проработал стабильно полторы минуты — счётчик ретраев сбрасывается
-            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if self.procs[id] != nil, self.desired[id] == true { self.gostRetries[id] = 0 }
+                self.procsSet(id, p)
+                self.markRunning(id, true)
+                self.desired[id] = true
+                self.gostRetries[id] = 0
+                self.appendLog("Мост запущен: 127.0.0.1:\(prog.localPort) → \(proxy.scheme)://\(proxy.display) («\(prog.name)»)")
+                // мост проработал стабильно полторы минуты — счётчик ретраев сбрасывается
+                DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+                    guard let self else { return }
+                    if self.procsContains(id), self.desired[id] == true { self.gostRetries[id] = 0 }
+                }
             }
-            appendLog("Мост запущен: 127.0.0.1:\(prog.localPort) → \(proxy.scheme)://\(proxy.display) («\(prog.name)»)")
         } catch {
-            appendLog("Ошибка запуска gost: \(error.localizedDescription)")
+            DispatchQueue.main.async { self.appendLog("Ошибка запуска gost: \(error.localizedDescription)") }
         }
     }
 
     func stopBridge(_ prog: ProgramConfig) {
-        desired[prog.id] = false
-        gostRetries[prog.id] = 0
-        if let p = procs[prog.id] {
+        let id = prog.id
+        let name = prog.name
+        let port = prog.localPort
+        desired[id] = false
+        gostRetries[id] = 0
+        if let p = procsGet(id) {
             p.terminate()
-        } else if adoptedIds.contains(prog.id) {
+        } else if adoptedIds.contains(id) {
             // мост от прошлого запуска приложения — останавливаем по порту
-            if let pid = Self.pidListening(prog.localPort) {
-                let kill = Process()
-                kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
-                kill.arguments = [pid]
-                try? kill.run()
-                kill.waitUntilExit()
+            workQueue.async { [weak self] in
+                if let pid = Self.pidListening(port) {
+                    let kill = Process()
+                    kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
+                    kill.arguments = [pid]
+                    try? kill.run()
+                    kill.waitUntilExit()
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.adoptedIds.remove(id)
+                    self?.appendLog("Мост «\(name)» остановлен (был запущен раньше).")
+                    self?.markRunning(id, false)
+                }
             }
-            adoptedIds.remove(prog.id)
-            appendLog("Мост «\(prog.name)» остановлен (был запущен раньше).")
-            markRunning(prog.id, false)
         }
     }
 
     /// Смена прокси на работающем мосту — перезапуск gost на том же порту
     func restartBridge(_ id: UUID) {
-        if let p = procs[id] {
+        if let p = procsGet(id) {
             p.terminate()
-        } else if adoptedIds.contains(id), let prog = programs.first(where: { $0.id == id }) {
-            // подхваченный мост — убиваем gost по порту
-            if let pid = Self.pidListening(prog.localPort) {
-                let kill = Process()
-                kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
-                kill.arguments = [pid]
-                try? kill.run()
-                kill.waitUntilExit()
+        } else if adoptedIds.contains(id) {
+            let port = programs.first(where: { $0.id == id })?.localPort ?? 0
+            if port > 0 {
+                workQueue.async { [weak self] in
+                    guard let self else { return }
+                    if let pid = Self.pidListening(port) {
+                        let kill = Process()
+                        kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
+                        kill.arguments = [pid]
+                        try? kill.run()
+                        kill.waitUntilExit()
+                    }
+                    DispatchQueue.main.async { self.adoptedIds.remove(id) }
+                }
             }
-            adoptedIds.remove(id)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self, self.procs[id] == nil,
-                  let prog = self.programs.first(where: { $0.id == id }) else { return }
-            self.startBridge(prog)
+            guard let self, !self.procsContains(id) else { return }
+            self.startBridge(ProgramConfig(id: id))
         }
     }
 
@@ -595,7 +626,7 @@ final class BridgeManager: ObservableObject {
     // MARK: запуск приложения через мост
 
     func launchProgram(_ prog: ProgramConfig) {
-        guard procs[prog.id] != nil else {
+        guard procsContains(prog.id) else {
             appendLog("«\(prog.name)»: сначала запусти мост, потом приложение.")
             return
         }

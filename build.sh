@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 APP="AIVA Proxy Bridge.app"
 EXEC="AIVAProxyBridge"
-VERSION="1.4.4"
+VERSION="1.4.5"
 ARCH=$(uname -m)
 if [ "$ARCH" = "arm64" ]; then TARGET="aarch64-apple-macos12.0"; else TARGET="x86_64-apple-macos12.0"; fi
 

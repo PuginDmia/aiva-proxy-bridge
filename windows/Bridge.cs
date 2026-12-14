@@ -69,12 +69,13 @@ public class BridgeManager
     public List<ProxyConfig> Proxies { get; private set; } = new();
     public List<ProgramConfig> Programs { get; private set; } = new();
 
-    readonly Dictionary<Guid, Process> procs = new();
-    readonly Dictionary<Guid, int> failCounts = new();
-    readonly Dictionary<Guid, bool> aliveState = new();
-    readonly Dictionary<Guid, bool> desired = new();   // мост должен работать
-    readonly Dictionary<Guid, int> gostRetries = new();
-    readonly Dictionary<Guid, Guid> lastFailoverFor = new(); // программа → прокси, с которого уже переключались
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Process> procs = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, int> failCounts = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> aliveState = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> desired = new();   // мост должен работать
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, int> gostRetries = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid> lastFailoverFor = new(); // программа → прокси, с которого уже переключались
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, DateTime> lastFailoverAt = new(); // анти-пинг-понг прокси
     readonly HashSet<Guid> adoptedIds = new();         // мосты от прошлых запусков приложения
     bool initDone;                                     // события не шлём, пока синглтон не доинициализирован
     bool isChecking;
@@ -281,7 +282,7 @@ public class BridgeManager
     {
         desired[g.Id] = false;
         gostRetries[g.Id] = 0;
-        if (procs.TryGetValue(g.Id, out var proc)) { try { proc.Kill(); } catch { } procs.Remove(g.Id); }
+        if (procs.TryRemove(g.Id, out var proc)) { try { proc.Kill(); } catch { } }
         Programs.RemoveAll(x => x.Id == g.Id);
         Save();
         BridgeStateChanged?.Invoke();
@@ -349,9 +350,12 @@ public class BridgeManager
         }
         foreach (var prog in targets)
         {
-            // не переключаем одну и ту же программу с одного и того же мёртвого прокси дважды
+            // анти-пинг-понг: одной программе — не чаще раза в 3 минуты
+            if (lastFailoverAt.TryGetValue(prog.Id, out var at) && (DateTime.UtcNow - at).TotalSeconds < 180) continue;
+            // и не переключаем повторно с того же мёртвого прокси
             if (lastFailoverFor.TryGetValue(prog.Id, out var lastFor) && lastFor == deadId) continue;
             lastFailoverFor[prog.Id] = deadId;
+            lastFailoverAt[prog.Id] = DateTime.UtcNow;
             var i = Programs.FindIndex(x => x.Id == prog.Id);
             if (i >= 0) Programs[i].ProxyId = repl.Id;
             Save();
@@ -454,7 +458,16 @@ public class BridgeManager
 
     public void StartBridge(ProgramConfig prog)
     {
-        if (procs.ContainsKey(prog.Id)) return;
+        var id = prog.Id;
+        // блокирующая работа — не на UI-потоке
+        Task.Run(() => StartBridgeCore(id));
+    }
+
+    void StartBridgeCore(Guid id)
+    {
+        if (procs.ContainsKey(id)) return;
+        var prog = Programs.FirstOrDefault(x => x.Id == id);
+        if (prog == null) return;
         // порт занят? если это старый gost — прибиваем и занимаем порт
         var busyPid = PidListening(prog.LocalPort);
         if (busyPid != null)
@@ -473,6 +486,7 @@ public class BridgeManager
                 return;
             }
         }
+        if (procs.ContainsKey(id)) return; // пока чистили порт, мог стартовать повторно
         var proxy = Proxies.FirstOrDefault(x => x.Id == prog.ProxyId);
         if (proxy == null) { AppendLog($"«{prog.Name}»: не выбран прокси — мост не запущен."); return; }
         var psi = new ProcessStartInfo(GostPath, $"-L http://127.0.0.1:{prog.LocalPort} -F \"{proxy.UpstreamUrl}\"")
@@ -483,13 +497,12 @@ public class BridgeManager
             RedirectStandardError = true,
         };
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        var id = prog.Id;
         var port = prog.LocalPort;
         p.OutputDataReceived += (s, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) AppendLog(e.Data); };
         p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) AppendLog(e.Data); };
         p.Exited += (s, e) => BeginUi(() =>
         {
-            procs.Remove(id);
+            procs.TryRemove(id, out _);
             SetRunning(id, false);
             AppendLog($"Мост остановлен: 127.0.0.1:{port}");
             // ретрай: мост должен работать, но gost умер сам (обрыв, сбой)
@@ -555,12 +568,21 @@ public class BridgeManager
         if (procs.TryGetValue(prog.Id, out var p)) { try { p.Kill(); } catch { } }
         else if (adoptedIds.Contains(prog.Id))
         {
-            // мост от прошлого запуска приложения — останавливаем по порту
-            var pid = PidListening(prog.LocalPort);
-            if (pid != null) KillPid(pid);
-            adoptedIds.Remove(prog.Id);
-            AppendLog($"Мост «{prog.Name}» остановлен (был запущен раньше).");
-            SetRunning(prog.Id, false);
+            // мост от прошлого запуска приложения — останавливаем по порту (в фоне)
+            var id = prog.Id;
+            var port = prog.LocalPort;
+            var name = prog.Name;
+            Task.Run(() =>
+            {
+                var pid = PidListening(port);
+                if (pid != null) KillPid(pid);
+                BeginUi(() =>
+                {
+                    adoptedIds.Remove(id);
+                    AppendLog($"Мост «{name}» остановлен (был запущен раньше).");
+                    SetRunning(id, false);
+                });
+            });
         }
     }
 
@@ -573,14 +595,18 @@ public class BridgeManager
         }
         else if (adoptedIds.Contains(id))
         {
-            // подхваченный мост — убиваем gost по порту
+            // подхваченный мост — убиваем gost по порту (в фоне, netstat/taskkill блокируют)
             var prog = Programs.FirstOrDefault(x => x.Id == id);
             if (prog != null)
             {
-                var pid = PidListening(prog.LocalPort);
-                if (pid != null) KillPid(pid);
+                var port = prog.LocalPort;
+                Task.Run(() =>
+                {
+                    var pid = PidListening(port);
+                    if (pid != null) KillPid(pid);
+                    adoptedIds.Remove(id);
+                });
             }
-            adoptedIds.Remove(id);
         }
         Task.Run(async () =>
         {
