@@ -118,6 +118,7 @@ final class BridgeManager: ObservableObject {
     private var lastFailoverAt: [UUID: Date] = [:]  // защита от пинг-понга прокси
     private var initDone = false              // уведомления не шлём, пока синглтон не доинициализирован
     private let workQueue = DispatchQueue(label: "bridge.work", qos: .userInitiated) // блокирующая работа не на UI-потоке
+    private var wasRunningAtLoad: Set<UUID> = [] // мосты, включённые до перезапуска приложения
     var settings = AppSettings()
 
     var gostPath: String {
@@ -136,7 +137,10 @@ final class BridgeManager: ObservableObject {
             proxies = cfg.proxies
             programs = cfg.programs
             if let s = cfg.settings { settings = s }
-            for i in programs.indices { programs[i].running = false }
+            for i in programs.indices where programs[i].running {
+                wasRunningAtLoad.insert(programs[i].id)
+                programs[i].running = false
+            }
         } else {
             importLegacy()
         }
@@ -144,6 +148,12 @@ final class BridgeManager: ObservableObject {
         appendLog("Автопроверка прокси каждые \(settings.healthIntervalSec) сек; упавший прокси у программ с авто-переключением заменяется на другой рабочий. Ретраи моста: \(settings.autoRestartGost ? "до \(settings.gostMaxRetries)" : "выключены").")
         startHealthMonitor()
         adoptRunningGosts()
+        // мосты, включённые до перезапуска приложения, поднимаем заново (если gost не выжил)
+        for prog in programs where wasRunningAtLoad.contains(prog.id)
+            && !adoptedIds.contains(prog.id) && !procsContains(prog.id) {
+            appendLog("↻ «\(prog.name)»: мост был включён — поднимаю после перезапуска приложения.")
+            startBridge(prog)
+        }
         initDone = true
     }
 
