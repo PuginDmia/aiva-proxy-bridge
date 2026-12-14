@@ -679,10 +679,11 @@ final class BridgeManager: ObservableObject {
         p.executableURL = url
         let bridge = "http://127.0.0.1:\(prog.localPort)"
         var env = ProcessInfo.processInfo.environment
-        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        // ALL_PROXY не ставим: ломает локальную связь UI↔сервер у CLI/GUI-приложений
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             env[k] = bridge
         }
-        env["NO_PROXY"] = "localhost,127.0.0.1"
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1,opencode.ai,*.opencode.ai,api.opencode.ai"
         p.environment = env
         var args = prog.launchArgs
             .replacingOccurrences(of: "{port}", with: String(prog.localPort))

@@ -690,9 +690,10 @@ public class BridgeManager
             UseShellExecute = false,
             Arguments = argsStr,
         };
-        foreach (var k in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" })
+        // ALL_PROXY не ставим: ломает локальную связь UI↔сервер у CLI/GUI-приложений
+        foreach (var k in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
             psi.EnvironmentVariables[k] = bridge;
-        psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1";
+        psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,::1,opencode.ai,*.opencode.ai,api.opencode.ai";
         try
         {
             Process.Start(psi);
