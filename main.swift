@@ -639,10 +639,21 @@ final class BridgeManager: ObservableObject {
     // MARK: запуск приложения через мост
 
     func launchProgram(_ prog: ProgramConfig) {
-        guard procsContains(prog.id) || adoptedIds.contains(prog.id) else {
-            appendLog("«\(prog.name)»: сначала запусти мост (галку), потом приложение.")
+        let id = prog.id
+        // мост не запущен — не отказываем, а сами включаем мост и запускаем приложение
+        if !procsContains(id) && !adoptedIds.contains(id) {
+            appendLog("«\(prog.name)»: мост не был запущен — включаю мост и запускаю приложение.")
+            startBridge(ProgramConfig(id: id))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, let fresh = self.programs.first(where: { $0.id == id }) else { return }
+                self.launchAppNow(fresh)
+            }
             return
         }
+        launchAppNow(prog)
+    }
+
+    private func launchAppNow(_ prog: ProgramConfig) {
         guard !prog.appPath.isEmpty else {
             appendLog("«\(prog.name)»: не указано приложение.")
             return

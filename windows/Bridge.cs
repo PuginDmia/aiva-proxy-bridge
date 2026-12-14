@@ -643,7 +643,26 @@ public class BridgeManager
 
     public void LaunchProgram(ProgramConfig prog)
     {
-        if (!procs.ContainsKey(prog.Id) && !adoptedIds.Contains(prog.Id)) { AppendLog($"«{prog.Name}»: сначала запусти мост (галку), потом приложение."); return; }
+        if (!procs.ContainsKey(prog.Id) && !adoptedIds.Contains(prog.Id))
+        {
+            AppendLog($"«{prog.Name}»: мост не был запущен — включаю мост и запускаю приложение.");
+            StartBridge(prog);
+            Task.Run(async () =>
+            {
+                await Task.Delay(2500);
+                BeginUi(() =>
+                {
+                    var fresh = Programs.FirstOrDefault(x => x.Id == prog.Id);
+                    if (fresh != null) LaunchAppNow(fresh);
+                });
+            });
+            return;
+        }
+        LaunchAppNow(prog);
+    }
+
+    void LaunchAppNow(ProgramConfig prog)
+    {
         if (string.IsNullOrWhiteSpace(prog.AppPath) || !File.Exists(prog.AppPath))
         {
             AppendLog($"«{prog.Name}»: не найдено приложение «{prog.AppPath}».");
