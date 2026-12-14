@@ -450,6 +450,7 @@ public class ProgramDialog : Form
     readonly ComboBox cbProxy = new();
     readonly CheckBox chkFailover = new();
     readonly CheckBox chkSepProfile = new();
+    readonly CheckBox chkNoProxy = new();
     readonly BridgeManager m = BridgeManager.Shared;
 
     public ProgramDialog(ProgramConfig? editing)
@@ -547,6 +548,11 @@ public class ProgramDialog : Form
         table.Controls.Add(chkSepProfile, 1, table.RowCount);
         table.RowCount++;
 
+        chkNoProxy.Text = "Без прокси-переменных (приложение само работает из РФ — например opencode)";
+        chkNoProxy.AutoSize = true;
+        table.Controls.Add(chkNoProxy, 1, table.RowCount);
+        table.RowCount++;
+
         var hint = new Label
         {
             Text = "«▶ Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server работает для Chromium-приложений: Chrome, Edge, Antigravity). Режим «Только сайты» подменяет --proxy-server на PAC-файл — работает в Chromium-приложениях, остальной трафик пойдёт напрямую.",
@@ -572,6 +578,7 @@ public class ProgramDialog : Form
         cbProxy.SelectedIndexChanged += (s, e) => { };
         chkFailover.Checked = true;
         chkSepProfile.Checked = true;
+        chkNoProxy.Checked = false;
         tbPort.Text = "8850";
         tbArgs.Text = "--proxy-server=http://127.0.0.1:{port}";
         if (editing != null)
@@ -582,6 +589,7 @@ public class ProgramDialog : Form
             tbArgs.Text = editing.LaunchArgs;
             chkFailover.Checked = editing.AutoFailover;
             chkSepProfile.Checked = editing.SeparateProfile;
+            chkNoProxy.Checked = editing.NoProxyEnv;
             cbRoute.SelectedIndex = editing.RouteMode == "domains" ? 1 : 0;
             tbDomains.Text = string.Join(Environment.NewLine, editing.Domains);
             if (editing.ProxyId != null)
@@ -606,6 +614,7 @@ public class ProgramDialog : Form
             g.LaunchArgs = tbArgs.Text;
             g.AutoFailover = chkFailover.Checked;
             g.SeparateProfile = chkSepProfile.Checked;
+            g.NoProxyEnv = chkNoProxy.Checked;
             g.RouteMode = cbRoute.SelectedIndex == 1 ? "domains" : "all";
             g.Domains = tbDomains.Lines
                 .Select(l => l.Trim())

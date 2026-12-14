@@ -34,6 +34,7 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
     var routeMode: String = "all"      // all — весь трафик через прокси | domains — только сайты из списка
     var domains: [String] = []         // сайты для режима domains
     var separateProfile: Bool = true   // отдельный профиль (нужно Chrome/Electron, чтобы применился прокси)
+    var noProxyEnv: Bool = false       // запустить БЕЗ прокси-переменных (приложению прокси не нужен)
     var running: Bool = false          // рантайм-статус, не сохраняется осмысленно
 
     static let defaultArgs = "--proxy-server=http://127.0.0.1:{port}"
@@ -42,7 +43,7 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
     init(id: UUID = UUID(), name: String = "", localPort: Int = 8848, proxyId: UUID? = nil,
          appPath: String = "", launchArgs: String = ProgramConfig.defaultArgs,
          autoFailover: Bool = true, routeMode: String = "all", domains: [String] = [],
-         separateProfile: Bool = true, running: Bool = false) {
+         separateProfile: Bool = true, noProxyEnv: Bool = false, running: Bool = false) {
         self.id = id
         self.name = name
         self.localPort = localPort
@@ -53,11 +54,12 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
         self.routeMode = routeMode
         self.domains = domains
         self.separateProfile = separateProfile
+        self.noProxyEnv = noProxyEnv
         self.running = running
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, localPort, proxyId, appPath, launchArgs, autoFailover, routeMode, domains, separateProfile
+        case id, name, localPort, proxyId, appPath, launchArgs, autoFailover, routeMode, domains, separateProfile, noProxyEnv
     }
 
     init(from decoder: Decoder) throws {
@@ -72,6 +74,7 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
         routeMode = try c.decodeIfPresent(String.self, forKey: .routeMode) ?? "all"
         domains = try c.decodeIfPresent([String].self, forKey: .domains) ?? []
         separateProfile = try c.decodeIfPresent(Bool.self, forKey: .separateProfile) ?? true
+        noProxyEnv = try c.decodeIfPresent(Bool.self, forKey: .noProxyEnv) ?? false
         running = false
     }
 }
@@ -672,8 +675,13 @@ final class BridgeManager: ObservableObject {
             return
         }
         let lowerApp = prog.appPath.lowercased()
-        let needsEnv = lowerApp.contains("opencode") || !prog.appPath.hasSuffix(".app")
-        if !needsEnv, Self.isChromiumBundle(prog.appPath) {
+        let needsEnv = !prog.noProxyEnv && (lowerApp.contains("opencode") || !prog.appPath.hasSuffix(".app"))
+        let chromium = Self.isChromiumBundle(prog.appPath)
+        if prog.noProxyEnv {
+            // приложению прокси не нужен (сам работает из РФ): чистый запуск без переменных и флагов
+            appendLog("«\(prog.name)»: запуск без прокси-переменных (прямой доступ).")
+        }
+        if !prog.noProxyEnv, needsEnv, chromium {
             // Chromium-семейство: через LaunchServices (-n = новый экземпляр), флаги прокси/профиля
             // передаются аргументами; переменные окружения не нужны
             let open = Process()
@@ -683,7 +691,10 @@ final class BridgeManager: ObservableObject {
                 .replacingOccurrences(of: "{port}", with: String(prog.localPort))
                 .components(separatedBy: .whitespaces)
                 .filter { !$0.isEmpty }
-            if prog.routeMode == "domains" {
+            if prog.noProxyEnv {
+                oargs = oargs.filter { !$0.contains("--proxy-server") && !$0.contains("--proxy-pac-url") }
+            }
+            if prog.routeMode == "domains" && !prog.noProxyEnv {
                 writePacFile(prog)
                 oargs = oargs.filter { !$0.contains("--proxy-server") }
                 oargs.append("--proxy-pac-url=file://\(pacPath(prog))")
@@ -727,17 +738,27 @@ final class BridgeManager: ObservableObject {
         p.executableURL = url
         let bridge = "http://127.0.0.1:\(prog.localPort)"
         var env = ProcessInfo.processInfo.environment
-        // ALL_PROXY не ставим: ломает локальную связь UI↔сервер у CLI/GUI-приложений
-        for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-            env[k] = bridge
+        if prog.noProxyEnv {
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                env.removeValue(forKey: k)
+            }
+            appendLog("«\(prog.name)»: прямой запуск без прокси-переменных.")
+        } else {
+            // ALL_PROXY не ставим: ломает локальную связь UI↔сервер у CLI/GUI-приложений
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                env[k] = bridge
+            }
+            env["NO_PROXY"] = "localhost,127.0.0.1,::1,opencode.ai,*.opencode.ai,api.opencode.ai"
         }
-        env["NO_PROXY"] = "localhost,127.0.0.1,::1,opencode.ai,*.opencode.ai,api.opencode.ai"
         p.environment = env
         var args = prog.launchArgs
             .replacingOccurrences(of: "{port}", with: String(prog.localPort))
             .components(separatedBy: .whitespaces)
             .filter { !$0.isEmpty }
-        if prog.routeMode == "domains" {
+        if prog.noProxyEnv {
+            args = args.filter { !$0.contains("--proxy-server") && !$0.contains("--proxy-pac-url") }
+        }
+        if prog.routeMode == "domains" && !prog.noProxyEnv {
             // только сайты из списка: PAC-файл вместо --proxy-server (работает в Chromium-приложениях)
             writePacFile(prog)
             args = args.filter { !$0.contains("--proxy-server") }
@@ -1130,6 +1151,7 @@ struct ProgramSheet: View {
     @State private var routeMode: String
     @State private var domainsText: String
     @State private var separateProfile: Bool
+    @State private var noProxyEnv: Bool
 
     static let portFormatter: NumberFormatter = {
         let f = NumberFormatter()
@@ -1148,6 +1170,7 @@ struct ProgramSheet: View {
         _routeMode = State(initialValue: editing?.routeMode ?? "all")
         _domainsText = State(initialValue: editing?.domains.joined(separator: "\n") ?? "")
         _separateProfile = State(initialValue: editing?.separateProfile ?? true)
+        _noProxyEnv = State(initialValue: editing?.noProxyEnv ?? false)
     }
 
     var body: some View {
@@ -1213,11 +1236,14 @@ struct ProgramSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Toggle("⟳ Автопереключение на другой прокси, если этот упал", isOn: $autoFailover)
-                Toggle("Отдельный профиль (для Chrome/Electron: уже запущенная копия перехватывает запуск и прокси не применяется; в новом профиле нужно заново залогиниться)", isOn: $separateProfile)
-                Text("«Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server для Chromium-приложений). Режим «Только сайты» подменяет --proxy-server на PAC-файл — работает в Chromium-приложениях (Chrome, Antigravity, Edge, Claude); обычный весь трафик — для всех программ.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("⟳ Автопереключение на другой прокси, если этот упал", isOn: $autoFailover)
+                    Toggle("Отдельный профиль (для Chrome/Electron: уже запущенная копия перехватывает запуск и прокси не применяется; в новом профиле нужно заново залогиниться)", isOn: $separateProfile)
+                    Toggle("Без прокси-переменных (приложение само работает из РФ — например opencode)", isOn: $noProxyEnv)
+                    Text("«Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY на мост и с аргументами выше (--proxy-server для Chromium-приложений). Режим «Только сайты» подменяет --proxy-server на PAC-файл. «Без прокси-переменных» — прямой запуск для приложений, которым прокси не нужен.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(width: 480)
             HStack {
@@ -1237,6 +1263,7 @@ struct ProgramSheet: View {
                         .map { $0.trimmingCharacters(in: .whitespaces) }
                         .filter { !$0.isEmpty }
                     pg.separateProfile = separateProfile
+                    pg.noProxyEnv = noProxyEnv
                     m.upsertProgram(pg)
                     dismiss()
                 }

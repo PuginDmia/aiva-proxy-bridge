@@ -43,6 +43,7 @@ public class ProgramConfig
     [JsonPropertyName("routeMode")] public string RouteMode { get; set; } = "all"; // all | domains
     [JsonPropertyName("domains")] public List<string> Domains { get; set; } = new();
     [JsonPropertyName("separateProfile")] public bool SeparateProfile { get; set; } = true;
+    [JsonPropertyName("noProxyEnv")] public bool NoProxyEnv { get; set; } = false;
     [JsonPropertyName("running")] public bool Running { get; set; } = false; // рантайм-статус
 }
 
@@ -669,6 +670,13 @@ public class BridgeManager
             return;
         }
         var bridge = $"http://127.0.0.1:{prog.LocalPort}";
+        if (prog.NoProxyEnv)
+        {
+            AppendLog($"«{prog.Name}»: прямой запуск без прокси-переменных (приложение работает из РФ напрямую).");
+            var psiClean = new ProcessStartInfo(prog.AppPath) { UseShellExecute = false };
+            try { Process.Start(psiClean); } catch (Exception ex) { AppendLog($"Ошибка запуска «{prog.Name}»: {ex.Message}"); }
+            return;
+        }
         var argsStr = prog.LaunchArgs.Replace("{port}", prog.LocalPort.ToString());
         if (prog.RouteMode == "domains")
         {
