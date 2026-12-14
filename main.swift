@@ -638,6 +638,19 @@ final class BridgeManager: ObservableObject {
 
     // MARK: запуск приложения через мост
 
+    /// Chromium-семейство (Chrome/Edge/Electron-приложения): прокси им достаточно флагами,
+    /// поэтому их можно запускать через LaunchServices (open -n) — тогда TCC-запросы
+    /// (Фото, папки) подписываются самим приложением, а не мостом
+    static func isChromiumBundle(_ appPath: String) -> Bool {
+        guard appPath.hasSuffix(".app") else { return false }
+        let fw = appPath + "/Contents/Frameworks"
+        for f in ["Google Chrome Framework.framework", "Chromium Framework.framework",
+                  "Electron Framework.framework", "Google Chrome for Testing.framework"] {
+            if FileManager.default.fileExists(atPath: fw + "/" + f) { return true }
+        }
+        return false
+    }
+
     func launchProgram(_ prog: ProgramConfig) {
         let id = prog.id
         // мост не запущен — не отказываем, а сами включаем мост и запускаем приложение
@@ -656,6 +669,41 @@ final class BridgeManager: ObservableObject {
     private func launchAppNow(_ prog: ProgramConfig) {
         guard !prog.appPath.isEmpty else {
             appendLog("«\(prog.name)»: не указано приложение.")
+            return
+        }
+        let lowerApp = prog.appPath.lowercased()
+        let needsEnv = lowerApp.contains("opencode") || !prog.appPath.hasSuffix(".app")
+        if !needsEnv, Self.isChromiumBundle(prog.appPath) {
+            // Chromium-семейство: через LaunchServices (-n = новый экземпляр), флаги прокси/профиля
+            // передаются аргументами; переменные окружения не нужны
+            let open = Process()
+            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            var oargs = ["-n", "-a", prog.appPath, "--args"]
+            oargs += prog.launchArgs
+                .replacingOccurrences(of: "{port}", with: String(prog.localPort))
+                .components(separatedBy: .whitespaces)
+                .filter { !$0.isEmpty }
+            if prog.routeMode == "domains" {
+                writePacFile(prog)
+                oargs = oargs.filter { !$0.contains("--proxy-server") }
+                oargs.append("--proxy-pac-url=file://\(pacPath(prog))")
+            }
+            if prog.separateProfile {
+                let profileDir = configURL.deletingLastPathComponent()
+                    .appendingPathComponent("profiles", isDirectory: true)
+                    .appendingPathComponent("port-\(prog.localPort)")
+                try? FileManager.default.createDirectory(at: profileDir, withIntermediateDirectories: true)
+                oargs.append("--user-data-dir=\(profileDir.path)")
+                oargs.append("--no-first-run")
+                oargs.append("--no-default-browser-check")
+            }
+            open.arguments = oargs
+            do {
+                try open.run()
+                appendLog("Запущено приложение «\(prog.name)» через мост http://127.0.0.1:\(prog.localPort) (LaunchServices).")
+            } catch {
+                appendLog("Ошибка запуска «\(prog.name)»: \(error.localizedDescription)")
+            }
             return
         }
         var exeURL: URL?

@@ -9,7 +9,7 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>AIVAProxyBridge</AssemblyName>
     <RootNamespace>AIVAProxyBridge</RootNamespace>
-    <Version>1.4.9</Version>
+    <Version>1.5.0</Version>
     <Nullable>annotations</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
