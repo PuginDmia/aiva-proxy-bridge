@@ -1373,6 +1373,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if (notification.object as? NSWindow) === window { window = nil }
     }
 
+    /// Повторный запуск из Launchpad/лаунчера, когда приложение уже работает, — открываем панель
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return false
+    }
+
     // MARK: настройки — отдельное маленькое окно
 
     private var settingsWindow: NSWindow?
