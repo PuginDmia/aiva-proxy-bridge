@@ -107,6 +107,7 @@ final class BridgeManager: ObservableObject {
     private var isChecking = false
     private var desired: [UUID: Bool] = [:]   // мост должен работать (включён пользователем)
     private var gostRetries: [UUID: Int] = [:]
+    private var lastFailoverFor: [UUID: UUID] = [:] // программа → прокси, с которого уже переключались
     private var initDone = false              // уведомления не шлём, пока синглтон не доинициализирован
     var settings = AppSettings()
 
@@ -233,7 +234,8 @@ final class BridgeManager: ObservableObject {
             }
         } else {
             failCounts[id, default: 0] += 1
-            if failCounts[id] == settings.failThreshold {
+            if (failCounts[id] ?? 0) >= settings.failThreshold {
+                // >= а не ==: чтобы программы, добавленные ПОСЛЕ смерти прокси, тоже переключались
                 failoverFrom(id)
             }
         }
@@ -263,11 +265,15 @@ final class BridgeManager: ObservableObject {
             return
         }
         for prog in targets {
+            // не переключаем одну и ту же программу с одного и того же мёртвого прокси дважды
+            guard lastFailoverFor[prog.id] != deadId else { continue }
+            lastFailoverFor[prog.id] = deadId
             if let i = programs.firstIndex(where: { $0.id == prog.id }) {
                 programs[i].proxyId = repl.id
             }
             save()
-            if procs[prog.id] != nil {
+            let runningSomewhere = procs[prog.id] != nil || adoptedIds.contains(prog.id)
+            if runningSomewhere {
                 restartBridge(prog.id)
                 appendLog("🔀 «\(prog.name)»: \(dead.display) не отвечает → мост переключён на \(repl.display)\(repl.country.isEmpty ? "" : " (\(repl.country))")")
             } else {
@@ -535,7 +541,19 @@ final class BridgeManager: ObservableObject {
 
     /// Смена прокси на работающем мосту — перезапуск gost на том же порту
     func restartBridge(_ id: UUID) {
-        procs[id]?.terminate()
+        if let p = procs[id] {
+            p.terminate()
+        } else if adoptedIds.contains(id), let prog = programs.first(where: { $0.id == id }) {
+            // подхваченный мост — убиваем gost по порту
+            if let pid = Self.pidListening(prog.localPort) {
+                let kill = Process()
+                kill.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
+                kill.arguments = [pid]
+                try? kill.run()
+                kill.waitUntilExit()
+            }
+            adoptedIds.remove(id)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.procs[id] == nil,
                   let prog = self.programs.first(where: { $0.id == id }) else { return }

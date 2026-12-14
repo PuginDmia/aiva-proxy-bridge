@@ -74,6 +74,7 @@ public class BridgeManager
     readonly Dictionary<Guid, bool> aliveState = new();
     readonly Dictionary<Guid, bool> desired = new();   // мост должен работать
     readonly Dictionary<Guid, int> gostRetries = new();
+    readonly Dictionary<Guid, Guid> lastFailoverFor = new(); // программа → прокси, с которого уже переключались
     readonly HashSet<Guid> adoptedIds = new();         // мосты от прошлых запусков приложения
     bool initDone;                                     // события не шлём, пока синглтон не доинициализирован
     bool isChecking;
@@ -313,7 +314,8 @@ public class BridgeManager
         {
             failCounts.TryGetValue(id, out var n);
             failCounts[id] = n + 1;
-            if (n + 1 == Settings.FailThreshold) FailoverFrom(id);
+            // >= а не ==: чтобы программы, добавленные ПОСЛЕ смерти прокси, тоже переключались
+            if (n + 1 >= Settings.FailThreshold) FailoverFrom(id);
         }
         aliveState[id] = alive;
     }
@@ -347,10 +349,13 @@ public class BridgeManager
         }
         foreach (var prog in targets)
         {
+            // не переключаем одну и ту же программу с одного и того же мёртвого прокси дважды
+            if (lastFailoverFor.TryGetValue(prog.Id, out var lastFor) && lastFor == deadId) continue;
+            lastFailoverFor[prog.Id] = deadId;
             var i = Programs.FindIndex(x => x.Id == prog.Id);
             if (i >= 0) Programs[i].ProxyId = repl.Id;
             Save();
-            if (procs.ContainsKey(prog.Id))
+            if (procs.ContainsKey(prog.Id) || adoptedIds.Contains(prog.Id))
             {
                 RestartBridge(prog.Id);
                 var cc = string.IsNullOrEmpty(repl.Country) ? "" : $" ({repl.Country})";
@@ -562,7 +567,21 @@ public class BridgeManager
     /// Смена прокси на работающем мосту — перезапуск gost на том же порту
     public void RestartBridge(Guid id)
     {
-        if (procs.TryGetValue(id, out var p)) { try { p.Kill(); } catch { } }
+        if (procs.TryGetValue(id, out var p))
+        {
+            try { p.Kill(); } catch { }
+        }
+        else if (adoptedIds.Contains(id))
+        {
+            // подхваченный мост — убиваем gost по порту
+            var prog = Programs.FirstOrDefault(x => x.Id == id);
+            if (prog != null)
+            {
+                var pid = PidListening(prog.LocalPort);
+                if (pid != null) KillPid(pid);
+            }
+            adoptedIds.Remove(id);
+        }
         Task.Run(async () =>
         {
             await Task.Delay(600);
