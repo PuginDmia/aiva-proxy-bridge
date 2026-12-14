@@ -449,6 +449,7 @@ public class ProgramDialog : Form
     readonly TextBox tbName = new(), tbPort = new(), tbApp = new(), tbArgs = new();
     readonly ComboBox cbProxy = new();
     readonly CheckBox chkFailover = new();
+    readonly CheckBox chkSepProfile = new();
     readonly BridgeManager m = BridgeManager.Shared;
 
     public ProgramDialog(ProgramConfig? editing)
@@ -541,6 +542,11 @@ public class ProgramDialog : Form
         table.Controls.Add(chkFailover, 1, table.RowCount);
         table.RowCount++;
 
+        chkSepProfile.Text = "Отдельный профиль (для Chrome/Electron — иначе уже запущенная копия перехватит запуск)";
+        chkSepProfile.AutoSize = true;
+        table.Controls.Add(chkSepProfile, 1, table.RowCount);
+        table.RowCount++;
+
         var hint = new Label
         {
             Text = "«▶ Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server работает для Chromium-приложений: Chrome, Edge, Antigravity). Режим «Только сайты» подменяет --proxy-server на PAC-файл — работает в Chromium-приложениях, остальной трафик пойдёт напрямую.",
@@ -565,6 +571,7 @@ public class ProgramDialog : Form
 
         cbProxy.SelectedIndexChanged += (s, e) => { };
         chkFailover.Checked = true;
+        chkSepProfile.Checked = true;
         tbPort.Text = "8850";
         tbArgs.Text = "--proxy-server=http://127.0.0.1:{port}";
         if (editing != null)
@@ -574,6 +581,7 @@ public class ProgramDialog : Form
             tbApp.Text = editing.AppPath;
             tbArgs.Text = editing.LaunchArgs;
             chkFailover.Checked = editing.AutoFailover;
+            chkSepProfile.Checked = editing.SeparateProfile;
             cbRoute.SelectedIndex = editing.RouteMode == "domains" ? 1 : 0;
             tbDomains.Text = string.Join(Environment.NewLine, editing.Domains);
             if (editing.ProxyId != null)
@@ -597,6 +605,7 @@ public class ProgramDialog : Form
             g.AppPath = tbApp.Text.Trim();
             g.LaunchArgs = tbArgs.Text;
             g.AutoFailover = chkFailover.Checked;
+            g.SeparateProfile = chkSepProfile.Checked;
             g.RouteMode = cbRoute.SelectedIndex == 1 ? "domains" : "all";
             g.Domains = tbDomains.Lines
                 .Select(l => l.Trim())

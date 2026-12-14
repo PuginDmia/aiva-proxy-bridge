@@ -42,6 +42,7 @@ public class ProgramConfig
     [JsonPropertyName("autoFailover")] public bool AutoFailover { get; set; } = true;
     [JsonPropertyName("routeMode")] public string RouteMode { get; set; } = "all"; // all | domains
     [JsonPropertyName("domains")] public List<string> Domains { get; set; } = new();
+    [JsonPropertyName("separateProfile")] public bool SeparateProfile { get; set; } = true;
     [JsonPropertyName("running")] public bool Running { get; set; } = false; // рантайм-статус
 }
 
@@ -633,7 +634,7 @@ public class BridgeManager
 
     public void LaunchProgram(ProgramConfig prog)
     {
-        if (!procs.ContainsKey(prog.Id)) { AppendLog($"«{prog.Name}»: сначала запусти мост, потом приложение."); return; }
+        if (!procs.ContainsKey(prog.Id) && !adoptedIds.Contains(prog.Id)) { AppendLog($"«{prog.Name}»: сначала запусти мост (галку), потом приложение."); return; }
         if (string.IsNullOrWhiteSpace(prog.AppPath) || !File.Exists(prog.AppPath))
         {
             AppendLog($"«{prog.Name}»: не найдено приложение «{prog.AppPath}».");
@@ -648,6 +649,13 @@ public class BridgeManager
             var parts = argsStr.Split(' ').Where(a => !a.Contains("--proxy-server")).ToList();
             parts.Add($"--proxy-pac-url=file:///{PacPath(prog).Replace('\\', '/')}");
             argsStr = string.Join(" ", parts);
+        }
+        if (prog.SeparateProfile)
+        {
+            // отдельный профиль: иначе уже запущенный Chrome/Electron перехватит запуск
+            var profileDir = Path.Combine(DataDir, "profiles", $"port-{prog.LocalPort}");
+            try { Directory.CreateDirectory(profileDir); } catch { }
+            argsStr += $" --user-data-dir=\"{profileDir}\" --no-first-run --no-default-browser-check";
         }
         var psi = new ProcessStartInfo(prog.AppPath)
         {

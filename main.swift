@@ -33,6 +33,7 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
     var autoFailover: Bool = true      // при падении прокси автоматически переключить на другой рабочий
     var routeMode: String = "all"      // all — весь трафик через прокси | domains — только сайты из списка
     var domains: [String] = []         // сайты для режима domains
+    var separateProfile: Bool = true   // отдельный профиль (нужно Chrome/Electron, чтобы применился прокси)
     var running: Bool = false          // рантайм-статус, не сохраняется осмысленно
 
     static let defaultArgs = "--proxy-server=http://127.0.0.1:{port}"
@@ -41,7 +42,7 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
     init(id: UUID = UUID(), name: String = "", localPort: Int = 8848, proxyId: UUID? = nil,
          appPath: String = "", launchArgs: String = ProgramConfig.defaultArgs,
          autoFailover: Bool = true, routeMode: String = "all", domains: [String] = [],
-         running: Bool = false) {
+         separateProfile: Bool = true, running: Bool = false) {
         self.id = id
         self.name = name
         self.localPort = localPort
@@ -51,11 +52,12 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
         self.autoFailover = autoFailover
         self.routeMode = routeMode
         self.domains = domains
+        self.separateProfile = separateProfile
         self.running = running
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, localPort, proxyId, appPath, launchArgs, autoFailover, routeMode, domains
+        case id, name, localPort, proxyId, appPath, launchArgs, autoFailover, routeMode, domains, separateProfile
     }
 
     init(from decoder: Decoder) throws {
@@ -69,6 +71,7 @@ struct ProgramConfig: Identifiable, Codable, Hashable {
         autoFailover = try c.decodeIfPresent(Bool.self, forKey: .autoFailover) ?? true
         routeMode = try c.decodeIfPresent(String.self, forKey: .routeMode) ?? "all"
         domains = try c.decodeIfPresent([String].self, forKey: .domains) ?? []
+        separateProfile = try c.decodeIfPresent(Bool.self, forKey: .separateProfile) ?? true
         running = false
     }
 }
@@ -626,8 +629,8 @@ final class BridgeManager: ObservableObject {
     // MARK: запуск приложения через мост
 
     func launchProgram(_ prog: ProgramConfig) {
-        guard procsContains(prog.id) else {
-            appendLog("«\(prog.name)»: сначала запусти мост, потом приложение.")
+        guard procsContains(prog.id) || adoptedIds.contains(prog.id) else {
+            appendLog("«\(prog.name)»: сначала запусти мост (галку), потом приложение.")
             return
         }
         guard !prog.appPath.isEmpty else {
@@ -669,6 +672,17 @@ final class BridgeManager: ObservableObject {
             writePacFile(prog)
             args = args.filter { !$0.contains("--proxy-server") }
             args.append("--proxy-pac-url=file://\(pacPath(prog))")
+        }
+        if prog.separateProfile {
+            // отдельный профиль: иначе уже запущенный Chrome/Electron перехватит запуск
+            // и откроет окно БЕЗ прокси
+            let profileDir = configURL.deletingLastPathComponent()
+                .appendingPathComponent("profiles", isDirectory: true)
+                .appendingPathComponent("port-\(prog.localPort)")
+            try? FileManager.default.createDirectory(at: profileDir, withIntermediateDirectories: true)
+            args.append("--user-data-dir=\(profileDir.path)")
+            args.append("--no-first-run")
+            args.append("--no-default-browser-check")
         }
         if !args.isEmpty { p.arguments = args }
         do {
@@ -1045,6 +1059,7 @@ struct ProgramSheet: View {
     @State private var autoFailover: Bool
     @State private var routeMode: String
     @State private var domainsText: String
+    @State private var separateProfile: Bool
 
     static let portFormatter: NumberFormatter = {
         let f = NumberFormatter()
@@ -1062,6 +1077,7 @@ struct ProgramSheet: View {
         _autoFailover = State(initialValue: editing?.autoFailover ?? true)
         _routeMode = State(initialValue: editing?.routeMode ?? "all")
         _domainsText = State(initialValue: editing?.domains.joined(separator: "\n") ?? "")
+        _separateProfile = State(initialValue: editing?.separateProfile ?? true)
     }
 
     var body: some View {
@@ -1128,6 +1144,7 @@ struct ProgramSheet: View {
                     }
                 }
                 Toggle("⟳ Автопереключение на другой прокси, если этот упал", isOn: $autoFailover)
+                Toggle("Отдельный профиль (для Chrome/Electron: уже запущенная копия перехватывает запуск и прокси не применяется; в новом профиле нужно заново залогиниться)", isOn: $separateProfile)
                 Text("«Приложение» запустит программу с HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на мост и с аргументами выше (--proxy-server для Chromium-приложений). Режим «Только сайты» подменяет --proxy-server на PAC-файл — работает в Chromium-приложениях (Chrome, Antigravity, Edge, Claude); обычный весь трафик — для всех программ.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1149,6 +1166,7 @@ struct ProgramSheet: View {
                         .components(separatedBy: .newlines)
                         .map { $0.trimmingCharacters(in: .whitespaces) }
                         .filter { !$0.isEmpty }
+                    pg.separateProfile = separateProfile
                     m.upsertProgram(pg)
                     dismiss()
                 }
