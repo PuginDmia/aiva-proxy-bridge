@@ -1302,7 +1302,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         refreshStatusIcon()
+
+        // меню-бар может быть переполнен: macOS прячет «лишние» статус-значки.
+        // раз в 30 сек проверяем, что наш значок реально на экране; если спрятали — пересоздаём
+        // (пересозданный значок встаёт в конец блока, в самое видное место)
+        let check = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.ensureStatusItemVisible()
+        }
+        check.tolerance = 5
     }
+
+    private func ensureStatusItemVisible() {
+        guard let button = statusItem?.button else { recreateStatusItem(); return }
+        guard let w = button.window else { recreateStatusItem(); return }
+        let onScreen = NSScreen.screens.contains { $0.frame.intersects(w.frame) }
+        if !onScreen {
+            recreateStatusItem()
+        }
+    }
+
+    private var lastRecreate = Date.distantPast
+
+    private func recreateStatusItem() {
+        // не чаще раза в 4 минуты, чтобы не молотить впустую при заполненном баре
+        guard Date().timeIntervalSince(lastRecreate) > 240 else { return }
+        lastRecreate = Date()
+        statusItem = nil // освобождение ссылки убирает старый значок из бара
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = Self.makeStatusIcon(active: BridgeManager.shared.programs.contains { $0.running })
+        item.button?.action = #selector(statusClicked)
+        item.button?.target = self
+        statusItem = item
+        BridgeManager.shared.appendLog("Значок в меню-баре пересоздан (macOS прятал его из-за переполнения бара).")
+    }
+
 
     /// Значок отражает статус: оранжевый — есть запущенные мосты, серый шаблонный — всё выключено
     private func refreshStatusIcon() {
